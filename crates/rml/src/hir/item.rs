@@ -1,3 +1,4 @@
+use rustc_hir::BodyId;
 use super::*;
 use crate::spec::SpecCase;
 
@@ -236,7 +237,9 @@ pub struct ImplItem {
 pub enum ImplItemKind {
     Const,
     Fn { 
-        sig: FnSig, 
+        sig: FnSig,
+        #[serde(skip)]
+        body_id: BodyId,
         body: Body
     },
     Type { 

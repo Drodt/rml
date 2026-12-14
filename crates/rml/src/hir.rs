@@ -597,11 +597,6 @@ pub enum QPath {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct BodyId {
-    pub hir_id: HirId,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum LangItem {
     Sized,
     Unsize,

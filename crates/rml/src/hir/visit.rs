@@ -56,7 +56,9 @@ create_visitor_traits! {
   hir_ty: HirTy,
   mut_hir_ty: MutHirTy,
   bare_fn_hir_ty: BareFnHirTy,
-  fn_decl: FnDecl
+  fn_decl: FnDecl,
+  impl_item: ImplItem,
+  impl_item_kind: ImplItemKind
 }
 
 pub fn visit_mod<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Mod) {
@@ -170,7 +172,11 @@ pub fn visit_pat<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Pat) {
     }
 }
 
-pub fn visit_impl<'a, V: Visit<'a> + ?Sized>(_v: &mut V, _x: &'a Impl) {}
+pub fn visit_impl<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Impl) {
+    for i in &x.items {
+        v.visit_impl_item(i);
+    }
+}
 
 pub fn visit_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Expr) {
     match x.kind.as_ref() {
@@ -419,5 +425,22 @@ pub fn visit_fn_decl<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a FnDecl) {
 
     if let FnRetTy::Return { ty } = &x.output {
         v.visit_hir_ty(ty);
+    }
+}
+
+pub fn visit_impl_item<'a, V: Visit<'a> + ?Sized> (v: &mut V, x: &'a ImplItem) {
+    v.visit_impl_item_kind(&x.kind);
+}
+
+pub fn visit_impl_item_kind<'a, V: Visit<'a> + ?Sized> (v: &mut V, x: &'a ImplItemKind) {
+    match x {
+        ImplItemKind::Const => {},
+        ImplItemKind::Fn {sig, body, .. } => {
+            v.visit_fn_decl(&sig.decl);
+            v.visit_body(body);
+        }
+        ImplItemKind::Type {ty} => {
+            v.visit_hir_ty(ty);
+        }
     }
 }

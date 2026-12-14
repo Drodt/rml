@@ -535,6 +535,7 @@ impl<'hir> FromHir<'hir, &'hir hir::ImplItemKind<'hir>> for ImplItemKind {
             hir::ImplItemKind::Const( ty, cir) => Self::Const,
             hir::ImplItemKind::Fn( sig, body_id) => Self::Fn {
                 sig: sig.hir_into(tcx),
+                body_id: *body_id,
                 body: tcx.hir_body(*body_id).hir_into(tcx),
             },
             hir::ImplItemKind::Type( ty ) => Self::Type {

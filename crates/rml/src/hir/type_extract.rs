@@ -12,6 +12,8 @@ use crate::{
         DefKind,
     },
 };
+use crate::hir::item::ImplItemKind;
+use crate::hir::visit::visit_impl_item_kind;
 
 pub fn extract_extra_info(m: &Mod, tcx: TyCtxt) -> (HashMap<HirId, Ty>, HashMap<DefId, AdtDef>, HashMap<HirId, (DefKind, Option<DefId>)>) {
     let mut c = Collector::new(tcx);
@@ -55,6 +57,16 @@ impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
             _ => (),
         }
         visit_item_kind(self, t)
+    }
+
+    fn visit_impl_item_kind(&mut self, t: &'a ImplItemKind) {
+        match t {
+            ImplItemKind::Fn {body_id, ..} => {
+                self.push_body_id(*body_id);
+            }
+            _ => {}
+        }
+        visit_impl_item_kind(self, t);
     }
 
     fn visit_anon_const(&mut self, t: &'a super::AnonConst) {

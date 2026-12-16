@@ -19,30 +19,28 @@ pub enum ItemKind {
         ident: Ident,
     },
     Use {
-        path: UsePath,
-        use_kind: UseKind,
+        tree: UseTree,
     },
     Static {
         ident: Ident,
         ty: HirTy,
-        r#const: bool,
+        r#mut: bool,
         body: Body,
     },
     Const {
         ty: HirTy,
         ident: Ident,
         generics: Generics,
-        #[serde(skip)]
-        body_id: rustc_hir::BodyId,
-        body: Body,
+        rhs: ConstItemRhs,
     },
     Fn {
         ident: Ident,
         sig: FnSig,
         generics: Generics,
-        #[serde(skip)]
-        body_id: rustc_hir::BodyId,
         body: Body,
+        /// Whether the function actually has a body. If not, `body` is made up by
+        /// the compiler.
+        has_body: bool,
         /// All cases of the specification.
         spec_cases: Vec<SpecCase>,
         ty_generics: Option<TyGenerics>,
@@ -52,10 +50,6 @@ pub enum ItemKind {
         ident: Ident,
         r#mod: Mod,
     },
-    // ForeignMod {
-    // abi: Abi,
-    // items: [ForeignItemRef],
-    // },
     // GlobalAsm(InlineAsm),
     TyAlias {
         ident: Ident,
@@ -79,14 +73,16 @@ pub enum ItemKind {
         generics: Generics,
     },
     Trait {
+        constness: bool,
         is_auto: bool,
-        is_safe: bool,
+        safety: bool,
         ident: Ident,
         generics: Generics,
         bounds: GenericBounds,
-        refs: Vec<TraitItemRef>,
+        items: Vec<TraitItem>,
     },
     TraitAlias {
+        constness: bool,
         ident: Ident,
         generics: Generics,
         bounds: GenericBounds,
@@ -97,9 +93,12 @@ pub enum ItemKind {
     Macro {
         ident: Ident,
         def: MacroDef,
-        kind: MacroKind,
+        kinds: MacroKinds,
     },
-    ForeignMod,
+    ForeignMod {
+        abi: String,
+        items: Vec<ForeignItem>,
+    },
     GlobalAsm,
 }
 
@@ -108,8 +107,18 @@ pub struct MacroDef {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Body {
+    #[serde(skip)]
+    pub id: BodyId,
     pub params: Vec<Param>,
     pub value: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+/// The right-hand side of a constant.
+pub enum ConstItemRhs {
+    Body { body: Body },
+    Direct { arg: ConstArg },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -132,7 +141,7 @@ pub struct FnHeader {
     pub safety: bool,
     pub constness: bool,
     pub asyncness: bool,
-    // pub abi: Abi,
+    pub abi: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -188,32 +197,91 @@ pub struct FieldDef {
     pub hir_id: HirId,
     pub def_id: LocalDefId,
     pub ty: HirTy,
+    pub safety: bool,
+    pub default: Option<AnonConst>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TraitItemRef {
-    pub id: TraitItemId,
+pub struct TraitItem {
     pub ident: Ident,
-    pub kind: AssocItemKind,
+    pub owner_id: OwnerId,
+    pub generics: Generics,
+    pub kind: TraitItemKind,
     pub span: Span,
+    pub defaultness: Defaultness,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TraitItemId {
+#[serde(tag = "serde_tag")]
+pub enum TraitItemKind {
+    Const {
+        ty: HirTy,
+        rhs: Option<ConstItemRhs>,
+    },
+    Fn {
+        sig: FnSig,
+        trait_fn: TraitFn,
+        /// All cases of the specification.
+        spec_cases: Vec<SpecCase>,
+        ty_generics: Option<TyGenerics>,
+    },
+    Type {
+        bounds: GenericBounds,
+        ty: Option<HirTy>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum TraitFn {
+    /// No default body in the trait, just a signature.
+    Required { params: Vec<Param> },
+    /// Both signature and body are provided in the trait.
+    Provided { body: Body },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForeignItem {
+    pub ident: Ident,
+    pub kind: ForeignItemKind,
     pub owner_id: OwnerId,
+    pub span: Span,
+    pub vis_span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum ForeignItemKind {
+    Fn {
+        sig: FnSig,
+        params: Vec<Param>,
+        generics: Generics,
+        ty_generics: Option<TyGenerics>,
+    },
+    Static {
+        ty: HirTy,
+        r#mut: bool,
+        safety: bool,
+    },
+    Type,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Impl {
     pub constness: bool,
+    pub generics: Generics,
+    pub of_trait: Option<TraitImplHeader>,
+    pub self_ty: HirTy,
+    pub items: Vec<ImplItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TraitImplHeader {
     pub safety: bool,
     pub polarity: ImplPolarity,
     pub defaultness: Defaultness,
     pub defaultness_span: Option<Span>,
-    pub generics: Generics,
-    pub of_trait: Option<TraitRef>,
-    pub self_ty: HirTy,
-    pub items: Vec<ImplItem>,
+    pub trait_ref: TraitRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -229,19 +297,36 @@ pub struct ImplItem {
     pub owner_id: OwnerId,
     pub generics: Generics,
     pub kind: ImplItemKind,
+    pub impl_kind: ImplItemImplKind,
     pub span: Span,
-    pub trait_item_def_id: Option<DefId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum ImplItemImplKind {
+    Inherent {
+        vis_span: Span,
+    },
+    Trait {
+        defaultness: Defaultness,
+        /// Item in the trait that this item implements.
+        trait_item_def_id: Option<DefId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum ImplItemKind {
-    Const,
+    Const {
+        ty: HirTy,
+        rhs: ConstItemRhs,
+    },
     Fn {
         sig: FnSig,
-        #[serde(skip)]
-        body_id: BodyId,
         body: Body,
+        /// All cases of the specification.
+        spec_cases: Vec<SpecCase>,
+        ty_generics: Option<TyGenerics>,
     },
     Type {
         ty: HirTy,
@@ -251,10 +336,6 @@ pub enum ImplItemKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum HirTyKind {
-    InferDelegation {
-        def_id: DefId,
-        kind: InferDelegationKind,
-    },
     Slice {
         ty: HirTy,
     },
@@ -263,33 +344,32 @@ pub enum HirTyKind {
         len: ConstArg,
     },
     Ptr {
-        ty: MutHirTy,
+        ty: HirTy,
+        r#mut: bool,
     },
     Ref {
         lifetime: Lifetime,
-        ty: MutHirTy,
+        ty: HirTy,
+        r#mut: bool,
     },
-    BareFn {
-        ty: BareFnHirTy,
+    FnPtr {
+        ty: FnPtrHirTy,
     },
     Never,
     Tup {
         tys: Vec<HirTy>,
     },
-    AnonAdt {
-        item: Item,
-    },
     Path {
         path: QPath,
     },
-    // OpaqueDef(Item, Vec<GenericArg>, bool),
+    /// An opaque type, i.e., `impl Trait`.
+    OpaqueDef {
+        ty: OpaqueTy,
+    },
     TraitObject {
         refs: Vec<PolyTraitRef>,
         lifetime: Lifetime,
         syntax: TraitObjectSyntax,
-    },
-    Typeof {
-        r#const: AnonConst,
     },
     Infer,
     Err,
@@ -297,7 +377,44 @@ pub enum HirTyKind {
         ty: HirTy,
         pat: TyPat,
     },
-    OpaqueDef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpaqueTy {
+    pub hir_id: HirId,
+    pub def_id: LocalDefId,
+    pub bounds: GenericBounds,
+    pub origin: OpaqueTyOrigin,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum OpaqueTyOrigin {
+    /// `-> impl Trait`
+    FnReturn {
+        /// The defining function.
+        parent: LocalDefId,
+        in_trait_or_impl: Option<RpitContext>,
+    },
+    /// `async fn`
+    AsyncFn {
+        /// The defining function.
+        parent: LocalDefId,
+        in_trait_or_impl: Option<RpitContext>,
+    },
+    /// `type Foo = impl Trait;`
+    TyAlias {
+        /// The type alias or associated type.
+        parent: LocalDefId,
+        in_assoc_ty: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum RpitContext {
+    Trait,
+    TraitImpl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -311,42 +428,21 @@ pub struct TyPat {
 #[serde(tag = "serde_tag")]
 pub enum TyPatKind {
     Range { start: ConstArg, end: ConstArg },
+    NotNull,
     Or { pats: Vec<TyPat> },
     Err,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "serde_tag")]
-pub enum AssocItemKind {
-    Const,
-    Fn { has_self: bool },
-    Type,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum TraitObjectSyntax {
     Dyn,
-    DynStar,
     None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "serde_tag")]
-pub enum InferDelegationKind {
-    Input { id: usize },
-    Output,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MutHirTy {
-    pub ty: HirTy,
-    pub mutbl: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct BareFnHirTy {
+pub struct FnPtrHirTy {
     pub safety: bool,
-    // pub abi: Abi,
+    pub abi: String,
     pub generic_params: Vec<GenericParam>,
     pub decl: FnDecl,
     pub param_idents: Vec<Option<Ident>>,
@@ -377,12 +473,33 @@ pub enum ImplicitSelfKind {
     None,
 }
 
-pub type UsePath = Path<Vec<Res>>;
+pub type UsePath = Path<PerNS>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// The resolutions of a path in each namespace.
+pub struct PerNS {
+    pub value_ns: Option<Res>,
+    pub type_ns: Option<Res>,
+    pub macro_ns: Option<Res>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UseTree {
+    pub prefix: UsePath,
+    pub kind: UseKind,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum UseKind {
     Single { ident: Ident },
     Glob,
-    ListStem,
+    Nested { items: Vec<NestedUseTree> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NestedUseTree {
+    pub tree: UseTree,
+    pub hir_id: HirId,
+    pub def_id: LocalDefId,
 }

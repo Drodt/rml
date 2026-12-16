@@ -40,12 +40,13 @@ pub enum Ty {
         r#mut: bool,
     },
     Ref {
+        region: Region,
         ty: Box<Ty>,
         r#mut: bool,
     },
     FnDef {
         def_id: DefId,
-        args: Vec<GenericTyArgKind>,
+        args: Binder<Vec<GenericTyArgKind>>,
     },
     FnPtr {
         binder: Binder<FnSigTys>,
@@ -53,7 +54,7 @@ pub enum Ty {
     },
     Dynamic {
         binders: Vec<Binder<ExistentialPredicate>>,
-        kind: DynKind,
+        region: Region,
     },
     Closure {
         def_id: DefId,
@@ -76,14 +77,14 @@ pub enum Ty {
         tys: Vec<Ty>,
     },
     Alias {
-        kind: AliasTyKind,
+        is_rigid: bool,
         ty: AliasTy,
     },
     Param {
         ty: ParamTy,
     },
     Bound {
-        idx: DebruijnIndex,
+        idx: BoundVarIndexKind,
         ty: BoundTy,
     },
     Placeholder {
@@ -166,12 +167,13 @@ pub enum Const {
     },
     Infer, //(InferConst),
     Bound {
-        idx: DebruijnIndex,
+        idx: BoundVarIndexKind,
         bound_var: BoundVar,
     },
     Placeholder, //(Placeholder<BoundVar>),
-    Unevaluated {
-        uc: UnevaluatedConst,
+    Alias {
+        is_rigid: bool,
+        ac: AliasConst,
     },
     Value {
         value: Value,
@@ -198,7 +200,6 @@ pub struct ParamConst {
 #[serde(tag = "serde_tag")]
 pub enum InferConst {
     Var { id: ConstVid },
-    EffectVar { id: EffectVid },
     Fresh { idx: u32 },
 }
 
@@ -227,22 +228,29 @@ pub enum CastKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct EffectVid(pub u32);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BoundVar(pub u32);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UnevaluatedConst {
-    pub def: DefId,
+pub struct AliasConst {
+    pub kind: AliasConstKind,
     pub args: Vec<GenericTyArgKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum AliasConstKind {
+    Projection { def_id: DefId },
+    InherentSelf { def_id: DefId },
+    InherentImpl { def_id: DefId },
+    Free { def_id: DefId },
+    Anon { def_id: DefId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum ValTree {
     Leaf { scalar_int: ScalarInt },
-    Branch { branches: Vec<ValTree> },
+    Branch { branches: Vec<Const> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -256,6 +264,7 @@ pub struct ScalarInt {
 pub enum Pattern {
     Range { start: Const, end: Const },
     Or { pats: Vec<Pattern> },
+    NotNull,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -276,14 +285,15 @@ pub enum BoundVarKind {
 #[serde(tag = "serde_tag")]
 pub enum BoundTyKind {
     Anon,
-    Param { def_id: DefId, symbol: Symbol },
+    Param { def_id: DefId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum BoundRegionKind {
     Anon,
-    Named { def_id: DefId, symbol: Symbol },
+    NamedForPrinting { name: Symbol },
+    Named { def_id: DefId },
     ClosureEnv,
 }
 
@@ -321,37 +331,89 @@ pub enum TyTerm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub enum DynKind {
-    Dyn,
-    DynStar,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
 pub enum AliasTyKind {
-    Projection,
-    Inherent,
-    Opaque,
-    Free,
+    Projection { def_id: DefId },
+    Inherent { def_id: DefId },
+    Opaque { def_id: DefId },
+    Free { def_id: DefId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AliasTy {
+    pub kind: AliasTyKind,
     pub args: Vec<GenericTyArgKind>,
-    pub def_id: DefId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum GenericTyArgKind {
-    Lifetime, //(Region)
+    Lifetime { region: Region },
     Type { ty: Ty },
     Const { r#const: Const },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum Region {
+    EarlyParam {
+        param: EarlyParamRegion,
+    },
+    Bound {
+        idx: BoundVarIndexKind,
+        region: BoundRegion,
+    },
+    LateParam {
+        param: LateParamRegion,
+    },
+    Static,
+    Var, //(RegionVid)
+    Placeholder {
+        placeholder: Placeholder<BoundRegion>,
+    },
+    /// The compiler erases the lifetimes of all types inside of bodies.
+    Erased,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EarlyParamRegion {
+    pub index: u32,
+    pub name: Symbol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BoundRegion {
+    pub var: BoundVar,
+    pub kind: BoundRegionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LateParamRegion {
+    pub scope: DefId,
+    pub kind: LateParamRegionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum LateParamRegionKind {
+    Anon { index: u32 },
+    NamedAnon { index: u32, name: Symbol },
+    Named { def_id: DefId },
+    ClosureEnv,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParamTy {
     pub index: u32,
     pub name: Symbol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum BoundVarIndexKind {
+    Bound { idx: DebruijnIndex },
+    Canonical,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -415,5 +477,8 @@ pub struct TyGenericParamDef {
 pub enum TyGenericParamDefKind {
     Lifetime,
     Type { has_default: bool, synthetic: bool },
-    Const { has_default: bool, synthetic: bool },
+    Const {
+        has_default: bool,
+        arg_pos: Option<u16>,
+    },
 }

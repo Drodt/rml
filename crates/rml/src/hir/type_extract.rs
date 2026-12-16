@@ -1,20 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
-use rustc_hir::BodyId;
 use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TyKind, TypingEnv};
 
 use super::{
-    HirId, ItemKind, Mod, OwnerId, Ty,
+    HirId, Mod, OwnerId, Ty,
     pat::PatKind,
-    visit::{Visit, visit_body, visit_expr, visit_item_kind, visit_pat},
+    visit::{Visit, visit_body, visit_expr, visit_pat},
 };
 use crate::{
     HirInto,
     hir::{
         DefId, DefKind,
-        item::ImplItemKind,
         ty::AdtDef,
-        visit::{visit_anon_const, visit_closure, visit_const_arg, visit_impl_item_kind},
+        visit::visit_const_arg,
     },
 };
 
@@ -34,7 +32,6 @@ pub fn extract_extra_info(
 struct Collector<'tcx> {
     ty_map: HashMap<HirId, Ty>,
     adt_map: HashMap<DefId, AdtDef>,
-    body_ids: Vec<BodyId>,
     tcx: TyCtxt<'tcx>,
     hir_ids: HashSet<HirId>,
     res_ids: HashMap<HirId, (DefKind, Option<DefId>)>,
@@ -47,13 +44,8 @@ impl<'tcx> Collector<'tcx> {
             ty_map: Default::default(),
             adt_map: Default::default(),
             hir_ids: Default::default(),
-            body_ids: Vec::with_capacity(2),
             res_ids: Default::default(),
         }
-    }
-
-    fn push_body_id(&mut self, id: BodyId) {
-        self.body_ids.push(id);
     }
 
     /// Add every ADT in `ty`, including nested ones and the
@@ -63,7 +55,7 @@ impl<'tcx> Collector<'tcx> {
             let Some(t) = arg.as_type() else { continue };
             match t.kind() {
                 TyKind::Adt(..) => self.insert_adt(t),
-                TyKind::FnDef(did, _) => self.collect_impl_self(*did),
+                TyKind::FnDef(did, _) => self.collect_impl_self(did),
                 _ => {}
             }
         }
@@ -78,7 +70,7 @@ impl<'tcx> Collector<'tcx> {
             self.tcx.def_kind(parent),
             rustc_hir::def::DefKind::Impl { .. }
         ) {
-            let self_ty = self.tcx.type_of(parent).instantiate_identity();
+            let self_ty = self.tcx.type_of(parent).instantiate_identity().skip_normalization();
             self.collect_adts(self_ty);
         }
     }
@@ -98,49 +90,20 @@ impl<'tcx> Collector<'tcx> {
 }
 
 impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
-    fn visit_item_kind(&mut self, t: &'a super::ItemKind) {
-        match t {
-            ItemKind::Fn { body_id, .. } => {
-                self.push_body_id(*body_id);
-            }
-            ItemKind::Const { body_id, .. } => self.push_body_id(*body_id),
-            _ => (),
-        }
-        visit_item_kind(self, t)
-    }
-
-    fn visit_impl_item_kind(&mut self, t: &'a ImplItemKind) {
-        match t {
-            ImplItemKind::Fn { body_id, .. } => {
-                self.push_body_id(*body_id);
-            }
-            _ => {}
-        }
-        visit_impl_item_kind(self, t);
-    }
-
-    fn visit_anon_const(&mut self, t: &'a super::AnonConst) {
-        self.push_body_id(t.body_id);
-        visit_anon_const(self, t);
-    }
-
     fn visit_body(&mut self, body: &'a super::Body) {
-        let Some(id) = self.body_ids.pop() else {
-            panic!("Encountered body {body:?} but no id was set");
-        };
-
         visit_body(self, body);
 
+        let id = body.id;
         let owner: OwnerId = id.hir_id.owner.into();
         let res = self.tcx.typeck_body(id);
 
         for (lid, def_res) in res.type_dependent_defs().items_in_stable_order() {
             if let Ok((kind, did)) = def_res {
-                let args = self.tcx.erase_regions(res.node_args(rustc_hir::HirId {
+                let args = self.tcx.erase_and_anonymize_regions(res.node_args(rustc_hir::HirId {
                     owner: id.hir_id.owner,
                     local_id: lid,
                 }));
-                let ty_env = TypingEnv::post_analysis(self.tcx, id.hir_id.owner);
+                let ty_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, id.hir_id.owner);
 
                 let hir_id = HirId {
                     owner: owner.clone(),
@@ -188,11 +151,6 @@ impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
         }
 
         visit_pat(self, t);
-    }
-
-    fn visit_closure(&mut self, t: &'a super::expr::Closure) {
-        self.push_body_id(t.body_id);
-        visit_closure(self, t);
     }
 
     fn visit_const_arg(&mut self, t: &'a super::ConstArg) {

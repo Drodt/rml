@@ -18,6 +18,8 @@ pub enum StmtKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LetStmt {
+    /// Span of `super` in `super let`.
+    pub super_: Option<Span>,
     pub pat: Pat,
     pub ty: Option<HirTy>,
     pub init: Option<Expr>,
@@ -33,6 +35,6 @@ pub enum LocalSource {
     Normal,
     AsyncFn,
     AwaitDesugar,
-    AssignDesugar { span: Span },
+    AssignDesugar,
     Contract,
 }

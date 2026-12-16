@@ -133,7 +133,6 @@ pub struct WherePredicate {
 pub enum WherePredicateKind {
     Bound(WhereBoundPredicate),
     Region(WhereRegionPredicate),
-    Eq(WhereEqPredicate),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -160,12 +159,6 @@ pub struct WhereRegionPredicate {
 }
 
 pub type GenericBounds = Vec<GenericBound>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct WhereEqPredicate {
-    pub lhs_ty: HirTy,
-    pub rhs_ty: HirTy,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
@@ -211,15 +204,21 @@ pub enum Res<Id = HirId> {
     },
     SelfTyAlias {
         alias_to: DefId,
-        forbid_generic: bool,
         is_trait_impl: bool,
     },
-    SelfCtor(DefId),
+    SelfCtor {
+        def_id: DefId,
+    },
     Local {
         id: Id,
     },
     ToolMod,
-    NonMacroAttr(NonMacroAttrKind),
+    OpenMod {
+        name: Symbol,
+    },
+    NonMacroAttr {
+        kind: NonMacroAttrKind,
+    },
     Err,
 }
 
@@ -276,13 +275,12 @@ pub enum DefKind {
     AssocFn,
     AssocConst,
     Macro {
-        kind: MacroKind,
+        kinds: MacroKinds,
     },
     ExternCrate,
     Use,
     ForeignMod,
     AnonConst,
-    InlineConst,
     OpaqueTy,
     Field,
     LifetimeParam,
@@ -292,12 +290,13 @@ pub enum DefKind {
     },
     Closure,
     SyntheticCoroutineBody,
+    TestBinderConstraints,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum NonMacroAttrKind {
-    Builtin(Symbol),
+    Builtin { name: Symbol },
     Tool,
     DeriveHelper,
     DeriveHelperCompat,
@@ -349,13 +348,14 @@ pub enum CtorOf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub enum MacroKind {
+/// The ways in which a macro can be used. A single macro may support several.
+pub struct MacroKinds {
     /// A bang macro `foo!()`.
-    Bang,
+    pub bang: bool,
     /// An attribute macro `#[foo]`.
-    Attr,
+    pub attr: bool,
     /// A derive macro `#[derive(Foo)]`
-    Derive,
+    pub derive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -388,6 +388,13 @@ pub enum GenericArg {
 pub struct InferArg {
     pub hir_id: HirId,
     pub span: Span,
+    pub kind: InferArgKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum InferArgKind {
+    TypeOrConst,
+    Const,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -431,8 +438,37 @@ pub enum GenericBound {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolyTraitRef {
     pub bound_generic_params: Vec<GenericParam>,
+    pub modifiers: TraitBoundModifiers,
     pub trait_ref: TraitRef,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TraitBoundModifiers {
+    pub constness: BoundConstness,
+    pub polarity: BoundPolarity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum BoundConstness {
+    /// `Type: Trait`
+    Never,
+    /// `Type: const Trait`
+    Always { span: Span },
+    /// `Type: [const] Trait`
+    Maybe { span: Span },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "serde_tag")]
+pub enum BoundPolarity {
+    /// `Type: Trait`
+    Positive,
+    /// `Type: !Trait`
+    Negative { span: Span },
+    /// `Type: ?Trait`
+    Maybe { span: Span },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -474,7 +510,9 @@ pub enum GenericParamKind {
     Const {
         ty: HirTy,
         default: Option<ConstArg>,
-        synthetic: bool,
+        /// The position of the function argument that supplies this parameter,
+        /// if any.
+        arg_pos: Option<u16>,
     },
 }
 
@@ -552,9 +590,9 @@ pub enum AngleBrackets {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum LifetimeSyntax {
-    Hidden,
-    Anonymous,
-    Named,
+    Implicit,
+    ExplicitAnonymous,
+    ExplicitBound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -568,22 +606,60 @@ pub enum Term {
 pub struct ConstArg {
     pub hir_id: HirId,
     pub kind: ConstArgKind,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "serde_tag")]
 pub enum ConstArgKind {
-    Path { path: QPath },
-    Anon { ac: AnonConst },
-    Infer { span: Span },
+    Tup {
+        args: Vec<ConstArg>,
+    },
+    Path {
+        path: QPath,
+    },
+    Anon {
+        ac: AnonConst,
+    },
+    /// Construction of a struct or struct variant.
+    Struct {
+        path: QPath,
+        fields: Vec<ConstArgExprField>,
+    },
+    /// Call of a tuple constructor.
+    TupleCall {
+        path: QPath,
+        args: Vec<ConstArg>,
+    },
+    Array {
+        array: ConstArgArrayExpr,
+    },
+    Error,
+    Infer,
+    Literal {
+        lit: LitKind,
+        negated: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConstArgExprField {
+    pub hir_id: HirId,
+    pub span: Span,
+    pub field: Ident,
+    pub expr: ConstArg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConstArgArrayExpr {
+    pub span: Span,
+    pub elems: Vec<ConstArg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnonConst {
     pub hir_id: HirId,
     pub def_id: LocalDefId,
-    #[serde(skip)]
-    pub body_id: rustc_hir::BodyId,
     pub body: Body,
     pub span: Span,
 }
@@ -593,208 +669,6 @@ pub struct AnonConst {
 pub enum QPath {
     Resolved { ty: Option<HirTy>, path: Path },
     TypeRelative { ty: HirTy, seg: PathSegment },
-    LangItem { item: LangItem, span: Span },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub enum LangItem {
-    Sized,
-    Unsize,
-    StructuralPeq,
-    Copy,
-    Clone,
-    CloneFn,
-    UseCloned,
-    Sync,
-    DiscriminantKind,
-    Discriminant,
-    PointeeTrait,
-    Metadata,
-    DynMetadata,
-    Freeze,
-    UnsafeUnpin,
-    FnPtrTrait,
-    FnPtrAddr,
-    Drop,
-    Destruct,
-    AsyncDrop,
-    AsyncDropInPlace,
-    CoerceUnsized,
-    DispatchFromDyn,
-    TransmuteOpts,
-    TransmuteTrait,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    Neg,
-    Not,
-    BitXor,
-    BitAnd,
-    BitOr,
-    Shl,
-    Shr,
-    AddAssign,
-    SubAssign,
-    MulAssign,
-    DivAssign,
-    RemAssign,
-    BitXorAssign,
-    BitAndAssign,
-    BitOrAssign,
-    ShlAssign,
-    ShrAssign,
-    Index,
-    IndexMut,
-    UnsafeCell,
-    UnsafePinned,
-    VaList,
-    Deref,
-    DerefMut,
-    DerefPure,
-    DerefTarget,
-    Receiver,
-    ReceiverTarget,
-    LegacyReceiver,
-    Fn,
-    FnMut,
-    FnOnce,
-    AsyncFn,
-    AsyncFnMut,
-    AsyncFnOnce,
-    AsyncFnOnceOutput,
-    CallOnceFuture,
-    CallRefFuture,
-    AsyncFnKindHelper,
-    AsyncFnKindUpvars,
-    FnOnceOutput,
-    Iterator,
-    FusedIterator,
-    Future,
-    FutureOutput,
-    AsyncIterator,
-    CoroutineState,
-    Coroutine,
-    CoroutineReturn,
-    CoroutineYield,
-    CoroutineResume,
-    Unpin,
-    Pin,
-    OrderingEnum,
-    PartialEq,
-    PartialOrd,
-    CVoid,
-    Panic,
-    PanicNounwind,
-    PanicFmt,
-    ConstPanicFmt,
-    PanicBoundsCheck,
-    PanicMisalignedPointerDereference,
-    PanicInfo,
-    PanicLocation,
-    PanicImpl,
-    PanicCannotUnwind,
-    PanicInCleanup,
-    PanicAddOverflow,
-    PanicSubOverflow,
-    PanicMulOverflow,
-    PanicDivOverflow,
-    PanicRemOverflow,
-    PanicNegOverflow,
-    PanicShrOverflow,
-    PanicShlOverflow,
-    PanicDivZero,
-    PanicRemZero,
-    PanicCoroutineResumed,
-    PanicAsyncFnResumed,
-    PanicAsyncGenFnResumed,
-    PanicGenFnNone,
-    PanicCoroutineResumedPanic,
-    PanicAsyncFnResumedPanic,
-    PanicAsyncGenFnResumedPanic,
-    PanicGenFnNonePanic,
-    PanicNullPointerDereference,
-    PanicCoroutineResumedDrop,
-    PanicAsyncFnResumedDrop,
-    PanicAsyncGenFnResumedDrop,
-    PanicGenFnNoneDrop,
-    BeginPanic,
-    FormatArgument,
-    FormatArguments,
-    FormatCount,
-    FormatPlaceholder,
-    FormatUnsafeArg,
-    ExchangeMalloc,
-    DropInPlace,
-    AllocLayout,
-    Start,
-    EhPersonality,
-    EhCatchTypeinfo,
-    OwnedBox,
-    GlobalAlloc,
-    PtrUnique,
-    PhantomData,
-    ManuallyDrop,
-    BikeshedGuaranteedNoDrop,
-    MaybeUninit,
-    Termination,
-    Try,
-    Tuple,
-    SliceLen,
-    TryTraitFromResidual,
-    TryTraitFromOutput,
-    TryTraitBranch,
-    TryTraitFromYeet,
-    PointerLike,
-    CoercePointeeValidated,
-    ConstParamTy,
-    UnsizedConstParamTy,
-    Poll,
-    PollReady,
-    PollPending,
-    AsyncGenReady,
-    AsyncGenPending,
-    AsyncGenFinished,
-    ResumeTy,
-    GetContext,
-    Context,
-    FuturePoll,
-    AsyncIteratorPollNext,
-    IntoAsyncIterIntoIter,
-    Option,
-    OptionSome,
-    OptionNone,
-    ResultOk,
-    ResultErr,
-    ControlFlowContinue,
-    ControlFlowBreak,
-    IntoFutureIntoFuture,
-    IntoIterIntoIter,
-    IteratorNext,
-    PinNewUnchecked,
-    RangeFrom,
-    RangeFull,
-    RangeInclusiveStruct,
-    RangeInclusiveNew,
-    Range,
-    RangeToInclusive,
-    RangeTo,
-    RangeMax,
-    RangeMin,
-    RangeSub,
-    RangeFromCopy,
-    RangeCopy,
-    RangeInclusiveCopy,
-    String,
-    CStr,
-    ContractBuildCheckEnsures,
-    ContractCheckRequires,
-    DefaultTrait4,
-    DefaultTrait3,
-    DefaultTrait2,
-    DefaultTrait1,
-    ContractCheckEnsures,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

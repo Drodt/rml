@@ -2348,6 +2348,10 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Ty<'tcx>> for Ty {
             rustc_type_ir::TyKind::Float(float_ty) => Self::Float {
                 ty: (&float_ty).into(),
             },
+            // TODO: Recursive types (e.g., `struct L { n: Option<Box<L>> }`)
+            // overflow the stack here, because each `AdtDef` contains the full
+            // types of its fields. A simple `async fn` overflows, too (std's
+            // `RawWaker` is recursive).
             rustc_type_ir::TyKind::Adt(def, args) => Self::Adt {
                 def: convert_adt_def(&def, tcx, value),
                 args: args.iter().map(|a| (&a).hir_into(tcx)).collect(),

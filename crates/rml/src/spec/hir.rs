@@ -369,8 +369,7 @@ struct LoopSpecCollector<'hir, 'a> {
 }
 
 impl<'v, 'a> intravisit::Visitor<'v> for LoopSpecCollector<'v, 'a> {
-    type MaybeTyCtxt =
-        <Self::NestedFilter as intravisit::nested_filter::NestedFilter<'v>>::MaybeTyCtxt;
+    type MaybeTyCtxt = <Self::NestedFilter as intravisit::NestedFilter<'v>>::MaybeTyCtxt;
     type NestedFilter = rustc_middle::hir::nested_filter::OnlyBodies;
 
     fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {

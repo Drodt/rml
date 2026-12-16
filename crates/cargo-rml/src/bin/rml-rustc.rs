@@ -1,51 +1,25 @@
 #![feature(rustc_private)]
 
-extern crate lazy_static;
 extern crate rustc_driver;
 extern crate rustc_errors;
-extern crate rustc_interface;
 extern crate rustc_session;
-extern crate termcolor;
 
 #[macro_use]
 extern crate log;
 
-use std::{env, panic, panic::PanicHookInfo, process::Command};
+use std::{env, process::Command};
 
 use cargo_rml::options::{Args, RmlArgs};
 use clap::*;
 use rml::callbacks::*;
-use rustc_driver::{DEFAULT_LOCALE_RESOURCES, run_compiler};
-use rustc_errors::emitter::HumanEmitter;
-use rustc_interface::interface::try_print_query_stack;
-use rustc_session::{EarlyDiagCtxt, config::ErrorOutputType};
-use termcolor::{ColorChoice, StandardStream};
+use rustc_driver::{compiler_entrypoint, install_ice_hook};
+use rustc_errors::DiagCtxtHandle;
+use rustc_session::{EarlyDiagCtxt, output::ErrorOutputType};
 
 const BUG_REPORT_URL: &str = "https://github.com/Drodt/rml/issues/new";
 
-lazy_static::lazy_static! {
-    static ref ICE_HOOK: Box<dyn Fn(&panic::PanicHookInfo<'_>) + Sync + Send + 'static> = {
-        let hook = panic::take_hook();
-        panic::set_hook(Box::new(report_panic));
-        hook
-    };
-}
-
-fn report_panic(info: &PanicHookInfo) {
-    (*ICE_HOOK)(info);
-
-    // Separate the output with an empty line
-    eprintln!();
-    let fallback_bundle =
-        rustc_errors::fallback_fluent_bundle(DEFAULT_LOCALE_RESOURCES.to_vec(), false);
-
-    let emitter = Box::new(HumanEmitter::new(
-        Box::new(StandardStream::stderr(ColorChoice::Auto)),
-        fallback_bundle,
-    ));
-    let diag_ctxt = rustc_errors::DiagCtxt::new(emitter);
-    let handle = diag_ctxt.handle();
-
+/// Added to the end of rustc's own panic report.
+fn report_panic(handle: DiagCtxtHandle<'_>) {
     let mut diagnostic = handle.struct_note("RML has panic-ed!");
     diagnostic.note("Oops, that shouldn't have happened, sorry about that.");
     diagnostic.note(format!(
@@ -54,13 +28,6 @@ fn report_panic(info: &PanicHookInfo) {
     ));
 
     diagnostic.emit();
-
-    // If backtraces are enabled, also print the query stack
-    let backtrace = env::var_os("RUST_BACKTRACE").map_or(false, |x| &x != "0");
-
-    if backtrace {
-        try_print_query_stack(handle, None, None);
-    }
 }
 
 struct DefaultCallbacks;
@@ -70,7 +37,7 @@ fn main() {
     let handler = EarlyDiagCtxt::new(ErrorOutputType::default());
     rustc_driver::init_rustc_env_logger(&handler);
     env_logger::init();
-    lazy_static::initialize(&ICE_HOOK);
+    install_ice_hook(BUG_REPORT_URL, report_panic);
 
     setup_plugin();
 }
@@ -107,7 +74,7 @@ fn setup_plugin() {
     // eprintln!("{is_wrapper} {primary_package} {has_contracts}");
 
     if normal_rustc || !(user_asked_for || has_contracts) {
-        run_compiler(&args, &mut DefaultCallbacks {});
+        compiler_entrypoint(&args, &mut DefaultCallbacks {});
     } else {
         args.push("-Cpanic=abort".to_owned());
         args.push("-Coverflow-checks=off".to_owned());
@@ -120,7 +87,7 @@ fn setup_plugin() {
 
         let mut callbacks = ExtractSpec::new(rml_args.to_options());
 
-        run_compiler(&args, &mut callbacks);
+        compiler_entrypoint(&args, &mut callbacks);
     }
 }
 

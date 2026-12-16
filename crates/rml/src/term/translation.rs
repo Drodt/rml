@@ -790,7 +790,7 @@ impl From<ExternAbi> for TermAbi {
             ExternAbi::Msp430Interrupt => Self::Msp430Interrupt,
             ExternAbi::X86Interrupt => Self::X86Interrupt,
             ExternAbi::EfiApi => Self::EfiApi,
-            ExternAbi::AvrInterrupt => Self::AvrNonBlockingInterrupt,
+            ExternAbi::AvrInterrupt => Self::AvrInterrupt,
             ExternAbi::AvrNonBlockingInterrupt => Self::AvrNonBlockingInterrupt,
             ExternAbi::CmseNonSecureCall => Self::CmseNonSecureCall,
             ExternAbi::System { unwind } => Self::System { unwind },
@@ -1282,7 +1282,7 @@ impl From<DefKind> for TermDefKind {
             DefKind::TyAlias { .. } => Self::TyAlias,
             DefKind::ForeignTy => Self::ForeignTy,
             DefKind::TraitAlias => Self::TraitAlias,
-            DefKind::AssocTy => Self::AssocConst,
+            DefKind::AssocTy => Self::AssocTy,
             DefKind::TyParam => Self::TyParam,
             DefKind::Fn => Self::Fn,
             DefKind::Const => Self::Const,
@@ -1295,7 +1295,7 @@ impl From<DefKind> for TermDefKind {
                 kind: kind.into(),
             },
             DefKind::AssocFn => Self::AssocFn,
-            DefKind::AssocConst => Self::AnonConst,
+            DefKind::AssocConst => Self::AssocConst,
             DefKind::Macro(k) => Self::Macro {
                 kind: if k.contains(MacroKinds::ATTR) {
                     TermMacroKind::Attr

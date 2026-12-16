@@ -26,8 +26,15 @@ pub fn is_spec_attr(attr: &Attribute, str: &str) -> bool {
     }
 }
 
+/// All attributes of `def_id`. To look for one exact path, use
+/// [`has_tool_attr`] instead.
+pub fn all_attrs<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> &'tcx [Attribute] {
+    #[expect(deprecated)]
+    tcx.get_all_attrs(def_id)
+}
+
 /// Whether `def_id` has a tool attribute with exactly the given `path`.
-fn has_tool_attr<const N: usize>(tcx: TyCtxt, def_id: DefId, path: [&str; N]) -> bool {
+pub fn has_tool_attr<const N: usize>(tcx: TyCtxt, def_id: DefId, path: [&str; N]) -> bool {
     tcx.tool_attrs(def_id, &path.map(Symbol::intern))
         .next()
         .is_some()
@@ -54,9 +61,7 @@ pub fn is_trusted(tcx: TyCtxt, def_id: DefId) -> bool {
 
 pub fn is_spec(tcx: TyCtxt, def_id: DefId) -> bool {
     // `tool_attrs` only finds exact paths, but we accept any `rml::spec::*`.
-    #[expect(deprecated)]
-    let attrs = tcx.get_all_attrs(def_id);
-    get_spec_part(attrs).is_some()
+    get_spec_part(all_attrs(tcx, def_id)).is_some()
 }
 
 /// Whether the item has a `#[pure]` attribute. Even if this returns `false`, it
@@ -85,30 +90,6 @@ pub fn get_spec_part<'a>(attrs: &'a [Attribute]) -> Option<(Symbol, &'a AttrItem
 
         if segs[0].as_str() == "rml" && segs[1].as_str() == "spec" {
             return Some((segs[2], attr));
-        }
-    }
-    None
-}
-
-pub fn get_attr<'a>(attrs: &'a [Attribute], path: &[&str]) -> Option<&'a AttrItem> {
-    for attr in attrs.iter() {
-        let Attribute::Tool { item: attr, .. } = attr else {
-            continue;
-        };
-
-        if attr.path.segments.len() != path.len() {
-            continue;
-        }
-
-        let matches = attr
-            .path
-            .segments
-            .iter()
-            .zip(path.iter())
-            .fold(true, |acc, (seg, s)| acc && seg.as_str() == *s);
-
-        if matches {
-            return Some(attr);
         }
     }
     None

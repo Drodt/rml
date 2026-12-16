@@ -17,7 +17,7 @@ use crate::{
     ghost::{convert_ghost_block, get_ghost_expr},
     snapshot::{convert_snapshot, get_snapshot_expr},
     spec::{SpecMap, collect_hir_specs},
-    util::{get_attr, is_spec},
+    util::{has_tool_attr, is_spec},
 };
 
 thread_local! {static SPEC_MAP: RefCell<Option<SpecMap>> = RefCell::new(None);}
@@ -58,9 +58,7 @@ impl<'hir> FromHir<'hir, &'hir hir::Mod<'hir>> for Mod {
                 .filter(|id| {
                     let did = id.owner_id.to_def_id();
                     let is_spec_fn = is_spec(tcx, did);
-                    let is_spec_const =
-                        get_attr(tcx.get_attrs_unchecked(did), &["rml", "spec_part_div_ref"])
-                            .is_some();
+                    let is_spec_const = has_tool_attr(tcx, did, ["rml", "spec_part_div_ref"]);
                     !(is_spec_fn || is_spec_const)
                 })
                 .map(|id| {

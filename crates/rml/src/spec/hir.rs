@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use rustc_attr_ir::Attribute;
 use rustc_hir::{
     ExprKind, HirId,
     intravisit::{self},
@@ -188,52 +189,52 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
     for did in tcx.hir_body_owners() {
         let did = did.to_def_id();
 
-        for attr in tcx.get_attrs_unchecked(did) {
+        for attr in util::all_attrs(tcx, did) {
             if util::is_attr(attr, "spec_case_ref") {
                 if let std::collections::hash_map::Entry::Vacant(e) = all_spec_case_refs.entry(did)
                 {
-                    e.insert(vec![attr.value_str().unwrap()]);
+                    e.insert(vec![value_str(attr).unwrap()]);
                 } else {
                     all_spec_case_refs
                         .get_mut(&did)
                         .unwrap()
-                        .push(attr.value_str().unwrap());
+                        .push(value_str(attr).unwrap());
                 }
             } else if util::is_attr(attr, "spec_normal") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_cases.insert(name, (did, SpecKind::Normal));
             } else if util::is_attr(attr, "spec_panic") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_cases.insert(name, (did, SpecKind::Panic));
             } else if util::is_spec_attr(attr, "pre") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_pres.insert(name, did);
             } else if util::is_spec_attr(attr, "post") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_posts.insert(name, did);
             } else if util::is_spec_attr(attr, "var") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_variants.insert(name, did);
             } else if util::is_spec_attr(attr, "div") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_diverges.insert(name, did);
             } else if util::is_spec_attr(attr, "struct_inv") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_struct_invs.insert(name, did);
             } else if util::is_spec_attr(attr, "enum_inv") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_enum_invs.insert(name, did);
             } else if util::is_spec_attr(attr, "trait_inv") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_trait_invs.insert(name, did);
             } else if util::is_spec_attr(attr, "loop_inv") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_loop_invs.insert(name, did);
             } else if util::is_spec_attr(attr, "loop_modi") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_loop_mods.insert(name, did);
             } else if util::is_spec_attr(attr, "loop_var") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 all_loop_vars.insert(name, did);
             }
         }
@@ -241,7 +242,7 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
 
     for id in tcx.hir_crate_items(()).free_items() {
         let did = id.owner_id.to_def_id();
-        for attr in tcx.get_attrs_unchecked(did) {
+        for attr in util::all_attrs(tcx, did) {
             if util::is_attr(attr, "struct_inv_ref") {
                 all_structs_with_invs.insert(did);
             } else if util::is_attr(attr, "enum_inv_ref") {
@@ -258,25 +259,25 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
         for sym in syms {
             let (cid, kind) = all_cases.remove(&sym).unwrap();
             let mut case = HirFnSpecCase::new(cid, kind);
-            for attr in tcx.get_attrs_unchecked(cid) {
+            for attr in util::all_attrs(tcx, cid) {
                 if util::is_attr(attr, "spec_part_pre_ref") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     case.push_pre(all_pres.remove(&name).unwrap());
                 } else if util::is_attr(attr, "spec_part_post_ref") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     case.push_post(
                         all_posts
                             .remove(&name)
                             .unwrap_or_else(|| panic!("{}", name.as_str().to_string())),
                     );
                 } else if util::is_attr(attr, "spec_part_var_ref") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     case.add_variant(all_variants.remove(&name).unwrap());
                 } else if util::is_attr(attr, "spec_part_div_ref") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     case.add_diverges(all_diverges.remove(&name).unwrap());
                 } else if util::is_attr(attr, "spec_name") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     case.add_name(name);
                 }
             }
@@ -287,9 +288,9 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
 
     for did in all_structs_with_invs {
         let mut invs = HirItemInvs::new(did);
-        for attr in tcx.get_attrs_unchecked(did) {
+        for attr in util::all_attrs(tcx, did) {
             if util::is_attr(attr, "struct_inv_ref") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 invs.push(all_struct_invs.remove(&name).unwrap());
             }
         }
@@ -298,9 +299,9 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
 
     for did in all_enums_with_invs {
         let mut invs = HirItemInvs::new(did);
-        for attr in tcx.get_attrs_unchecked(did) {
+        for attr in util::all_attrs(tcx, did) {
             if util::is_attr(attr, "enum_inv_ref") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 invs.push(all_enum_invs.remove(&name).unwrap());
             }
         }
@@ -309,9 +310,9 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
 
     for did in all_traits_with_invs {
         let mut invs = HirItemInvs::new(did);
-        for attr in tcx.get_attrs_unchecked(did) {
+        for attr in util::all_attrs(tcx, did) {
             if util::is_attr(attr, "trait_inv_ref") {
-                let name = attr.value_str().unwrap();
+                let name = value_str(attr).unwrap();
                 invs.push(all_trait_invs.remove(&name).unwrap());
             }
         }
@@ -340,6 +341,11 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
     }
 
     map
+}
+
+/// The string value of an attribute of the form `#[path = "value"]`.
+fn value_str(attr: &Attribute) -> Option<Symbol> {
+    attr.value_lit()?.value_as_str()
 }
 
 fn collect_loop_specs(
@@ -379,13 +385,13 @@ impl<'v, 'a> intravisit::Visitor<'v> for LoopSpecCollector<'v, 'a> {
 
             for attr in self.tcx.hir_attrs(ex.hir_id) {
                 if util::is_attr(attr, "loop_inv_ref") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     inv_refs.push(name);
                 } else if util::is_attr(attr, "loop_modi_ref") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     mod_ref = Some(name);
                 } else if util::is_attr(attr, "loop_var_ref") {
-                    let name = attr.value_str().unwrap();
+                    let name = value_str(attr).unwrap();
                     var_ref = Some(name);
                 }
             }

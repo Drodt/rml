@@ -132,7 +132,7 @@ impl<'a, 'tcx> thir::visit::Visitor<'a, 'tcx> for PurityVisitor<'a, 'tcx> {
 
                         todo!(
                             "Error handling {msg} {:?}",
-                            self.tcx.get_attrs_unchecked(self.did)
+                            util::all_attrs(self.tcx, self.did)
                         )
                         // self.tcx.sess.span_err_with_code(
                         // self.thir[fun].span,

@@ -634,9 +634,33 @@ pub struct TermConstArg {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub enum TermConstArgKind {
+    Tup(Vec<TermConstArg>),
     Path(TermQPath),
     Anon(TermAnonConst),
+    /// Construction of a struct or struct variant.
+    Struct {
+        path: TermQPath,
+        fields: Vec<TermConstArgField>,
+    },
+    /// Call of a tuple constructor.
+    TupleCall {
+        path: TermQPath,
+        args: Vec<TermConstArg>,
+    },
+    Array(Vec<TermConstArg>),
     Infer,
+    Literal {
+        lit: TermLitKind,
+        negated: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TermConstArgField {
+    pub hir_id: HirId,
+    pub span: Span,
+    pub field: Ident,
+    pub arg: TermConstArg,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -680,9 +704,12 @@ pub enum TermAngleBrackets {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub enum TermLifetimeSyntax {
-    Hidden,
-    Anonymous,
-    Named,
+    /// E.g., `&Type`.
+    Implicit,
+    /// E.g., `&'_ Type`.
+    ExplicitAnonymous,
+    /// E.g., `&'a Type`.
+    ExplicitBound,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -711,6 +738,9 @@ pub enum TermTyKind {
         ty: Box<TermTy>,
         r#mut: bool,
     },
+    FnPtr {
+        ty: TermFnPtrTy,
+    },
     Never,
     Tup {
         tys: Vec<TermTy>,
@@ -735,6 +765,17 @@ pub enum TermTyKind {
     Pat {
         ty: Box<TermTy>,
         pat: TermTyPat,
+    },
+    /// Field representing type (`field_of!(Struct, field)`).
+    FieldOf {
+        ty: Box<TermTy>,
+        variant: Option<Ident>,
+        field: Ident,
+    },
+    /// A view of a type, `T.{ field_1, field_2 }`.
+    View {
+        ty: Box<TermTy>,
+        fields: Vec<Ident>,
     },
     Infer,
 }
@@ -770,7 +811,7 @@ pub struct TermOpaqueTy {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct TermBareFnTy {
+pub struct TermFnPtrTy {
     pub abi: TermAbi,
     pub generic_params: Vec<TermGenericParam>,
     pub decl: TermFnDecl,
@@ -820,20 +861,19 @@ pub enum TermAbi {
     EfiApi,
     AvrInterrupt,
     AvrNonBlockingInterrupt,
-    CCmseNonSecureCall,
-    CCmseNonSecureEntry,
+    CmseNonSecureCall,
+    CmseNonSecureEntry,
     System { unwind: bool },
     RustCall,
-    Unadjusted,
     RustCold,
+    RustInvalid,
+    RustPreserveNone,
+    RustTail,
+    LlvmIntrinsic,
+    Custom,
+    Swift,
     RiscvInterruptM,
     RiscvInterruptS,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct TermMutTy {
-    pub ty: TermTy,
-    pub mutbl: TermMutability,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -852,7 +892,6 @@ pub enum TermMutability {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub enum TermTraitObjectSyntax {
     Dyn,
-    DynStar,
     None,
 }
 
@@ -925,10 +964,6 @@ pub enum TermQPath {
     TypeRelative {
         ty: Box<TermTy>,
         seg: TermPathSegment,
-    },
-    LangItem {
-        item: TermLangItem,
-        span: Span,
     },
 }
 

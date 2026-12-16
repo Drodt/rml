@@ -30,6 +30,9 @@ impl PpAnn for NoAnn {}
 
 impl Callbacks for ExtractSpec {
     fn config(&mut self, config: &mut Config) {
+        // Type checking evaluates constants, which would otherwise remove the
+        // THIR bodies we need to check for purity.
+        config.opts.unstable_opts.no_steal_thir = true;
         config.override_queries = Some(|_, providers| {
             providers.queries.mir_built = |tcx, did| {
                 let mir = (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, did);

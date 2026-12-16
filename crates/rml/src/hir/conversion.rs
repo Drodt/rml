@@ -532,13 +532,13 @@ impl<'hir> FromHir<'hir, &'hir hir::ImplItemRef> for ImplItem {
 impl<'hir> FromHir<'hir, &'hir hir::ImplItemKind<'hir>> for ImplItemKind {
     fn from_hir(value: &'hir hir::ImplItemKind<'hir>, tcx: TyCtxt<'hir>) -> Self {
         match value {
-            hir::ImplItemKind::Const( ty, cir) => Self::Const,
-            hir::ImplItemKind::Fn( sig, body_id) => Self::Fn {
+            hir::ImplItemKind::Const(..) => Self::Const,
+            hir::ImplItemKind::Fn(sig, body_id) => Self::Fn {
                 sig: sig.hir_into(tcx),
                 body_id: *body_id,
                 body: tcx.hir_body(*body_id).hir_into(tcx),
             },
-            hir::ImplItemKind::Type( ty ) => Self::Type {
+            hir::ImplItemKind::Type(ty) => Self::Type {
                 ty: (*ty).hir_into(tcx),
             },
         }

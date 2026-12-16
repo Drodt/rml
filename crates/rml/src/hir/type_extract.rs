@@ -1,21 +1,31 @@
 use std::collections::{HashMap, HashSet};
-use rustc_span::def_id::LocalDefId;
+
 use rustc_hir::BodyId;
-use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TypingEnv};
-use super::{pat::PatKind, visit::{Visit, visit_body, visit_expr, visit_item_kind, visit_pat}, HirId, ItemKind, Mod, OwnerId, Ty, CrateNum, DefIndex};
+use rustc_middle::ty::{Instance, InstanceKind, TyCtxt, TyKind, TypingEnv};
+
+use super::{
+    HirId, ItemKind, Mod, OwnerId, Ty,
+    pat::PatKind,
+    visit::{Visit, visit_body, visit_expr, visit_item_kind, visit_pat},
+};
 use crate::{
     HirInto,
     hir::{
-        DefId,
+        DefId, DefKind,
+        item::ImplItemKind,
         ty::AdtDef,
-        visit::{visit_anon_const, visit_closure, visit_const_arg},
-        DefKind,
+        visit::{visit_anon_const, visit_closure, visit_const_arg, visit_impl_item_kind},
     },
 };
-use crate::hir::item::ImplItemKind;
-use crate::hir::visit::visit_impl_item_kind;
 
-pub fn extract_extra_info(m: &Mod, tcx: TyCtxt) -> (HashMap<HirId, Ty>, HashMap<DefId, AdtDef>, HashMap<HirId, (DefKind, Option<DefId>)>) {
+pub fn extract_extra_info(
+    m: &Mod,
+    tcx: TyCtxt,
+) -> (
+    HashMap<HirId, Ty>,
+    HashMap<DefId, AdtDef>,
+    HashMap<HirId, (DefKind, Option<DefId>)>,
+) {
     let mut c = Collector::new(tcx);
     c.visit_mod(m);
     (c.ty_map, c.adt_map, c.res_ids)
@@ -45,6 +55,46 @@ impl<'tcx> Collector<'tcx> {
     fn push_body_id(&mut self, id: BodyId) {
         self.body_ids.push(id);
     }
+
+    /// Add every ADT in `ty`, including nested ones and the
+    /// `Self` type of any impl an `FnDef` belongs to.
+    fn collect_adts(&mut self, ty: rustc_middle::ty::Ty<'tcx>) {
+        for arg in ty.walk() {
+            let Some(t) = arg.as_type() else { continue };
+            match t.kind() {
+                TyKind::Adt(..) => self.insert_adt(t),
+                TyKind::FnDef(did, _) => self.collect_impl_self(*did),
+                _ => {}
+            }
+        }
+    }
+
+    /// If `did` is an associated item of an impl, add the impl's self type.
+    fn collect_impl_self(&mut self, did: rustc_span::def_id::DefId) {
+        let Some(parent) = self.tcx.opt_parent(did) else {
+            return;
+        };
+        if matches!(
+            self.tcx.def_kind(parent),
+            rustc_hir::def::DefKind::Impl { .. }
+        ) {
+            let self_ty = self.tcx.type_of(parent).instantiate_identity();
+            self.collect_adts(self_ty);
+        }
+    }
+
+    fn insert_adt(&mut self, t: rustc_middle::ty::Ty<'tcx>) {
+        let TyKind::Adt(adt, _) = t.kind() else {
+            return;
+        };
+        let did: DefId = (&adt.did()).into();
+        if self.adt_map.contains_key(&did) {
+            return;
+        }
+        if let Ty::Adt { def, .. } = (&t).hir_into(self.tcx) {
+            self.adt_map.insert(did, def);
+        }
+    }
 }
 
 impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
@@ -61,7 +111,7 @@ impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
 
     fn visit_impl_item_kind(&mut self, t: &'a ImplItemKind) {
         match t {
-            ImplItemKind::Fn {body_id, ..} => {
+            ImplItemKind::Fn { body_id, .. } => {
                 self.push_body_id(*body_id);
             }
             _ => {}
@@ -83,7 +133,6 @@ impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
 
         let owner: OwnerId = id.hir_id.owner.into();
         let res = self.tcx.typeck_body(id);
-        let sess = (*self.tcx).sess.source_map();
 
         for (lid, def_res) in res.type_dependent_defs().items_in_stable_order() {
             if let Ok((kind, did)) = def_res {
@@ -119,11 +168,8 @@ impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
             if !self.hir_ids.remove(&hir_id) {
                 continue;
             }
+            self.collect_adts(*ty);
             let ty: Ty = ty.hir_into(self.tcx);
-            if let Ty::Adt { def, .. } = &ty {
-                let def = def.clone();
-                self.adt_map.insert(def.did.clone(), def);
-            }
             self.ty_map.insert(hir_id, ty);
         }
     }

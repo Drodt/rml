@@ -428,18 +428,18 @@ pub fn visit_fn_decl<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a FnDecl) {
     }
 }
 
-pub fn visit_impl_item<'a, V: Visit<'a> + ?Sized> (v: &mut V, x: &'a ImplItem) {
+pub fn visit_impl_item<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ImplItem) {
     v.visit_impl_item_kind(&x.kind);
 }
 
-pub fn visit_impl_item_kind<'a, V: Visit<'a> + ?Sized> (v: &mut V, x: &'a ImplItemKind) {
+pub fn visit_impl_item_kind<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ImplItemKind) {
     match x {
-        ImplItemKind::Const => {},
-        ImplItemKind::Fn {sig, body, .. } => {
+        ImplItemKind::Const => {}
+        ImplItemKind::Fn { sig, body, .. } => {
             v.visit_fn_decl(&sig.decl);
             v.visit_body(body);
         }
-        ImplItemKind::Type {ty} => {
+        ImplItemKind::Type { ty } => {
             v.visit_hir_ty(ty);
         }
     }

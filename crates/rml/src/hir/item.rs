@@ -1,4 +1,5 @@
 use rustc_hir::BodyId;
+
 use super::*;
 use crate::spec::SpecCase;
 
@@ -236,14 +237,14 @@ pub struct ImplItem {
 #[serde(tag = "serde_tag")]
 pub enum ImplItemKind {
     Const,
-    Fn { 
+    Fn {
         sig: FnSig,
         #[serde(skip)]
         body_id: BodyId,
-        body: Body
+        body: Body,
     },
-    Type { 
-        ty: HirTy
+    Type {
+        ty: HirTy,
     },
 }
 

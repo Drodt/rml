@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use expr::*;
 use item::*;
 use pat::*;
@@ -19,6 +21,7 @@ pub struct Crate {
     pub top_mod: Mod,
     pub types: Vec<HirIdTypeMapping>,
     pub adts: Vec<DefIdAdtMapping>,
+    pub field_types: Vec<FieldTypes>,
     pub resolutions: Vec<ResolutionMapping>,
 }
 
@@ -58,6 +61,19 @@ impl From<(HirId, Ty)> for HirIdTypeMapping {
 pub struct DefIdAdtMapping {
     pub def_id: DefId,
     pub def: AdtDef,
+}
+
+/// The resolved types of all fields of one specific struct, enum, or union
+/// type, e.g., `Vec<u8>`. Associated types and constants are replaced by their
+/// values where possible, and all lifetimes are erased.
+///
+/// We only store these for types in [`Crate::types`] that do not depend on
+/// generic parameters. We do not follow the fields to further types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FieldTypes {
+    /// Always a [`Ty::Adt`].
+    pub ty: Ty,
+    pub variants: HashMap<VariantIdx, HashMap<FieldIdx, Ty>>,
 }
 
 impl From<(DefId, AdtDef)> for DefIdAdtMapping {

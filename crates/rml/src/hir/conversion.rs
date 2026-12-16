@@ -53,7 +53,7 @@ pub fn convert(tcx: TyCtxt<'_>) -> Crate {
         let top_mod = m.hir_into(tcx);
         // Do not continue with constructs we could not convert.
         tcx.dcx().abort_if_errors();
-        let (types, adts, res) = extract_extra_info(&top_mod, tcx);
+        let (types, adts, field_types, res) = extract_extra_info(&top_mod, tcx);
         let types = types.into_iter().map(Into::into).collect();
         let adts = adts.into_iter().map(Into::into).collect();
         let resolutions = res.into_iter().map(Into::into).collect();
@@ -61,6 +61,7 @@ pub fn convert(tcx: TyCtxt<'_>) -> Crate {
             top_mod,
             types,
             adts,
+            field_types,
             resolutions,
         }
     })

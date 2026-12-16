@@ -38,10 +38,10 @@ impl Parse for LogicSubject {
             syn::ReturnType::Default => {
                 return Err(input.error("logic functions must have a return type"));
             }
-            syn::ReturnType::Type(_, box Type::Never(_)) => {
+            syn::ReturnType::Type(_, Type::Never(_)) => {
                 return Err(input.error("logic functions cannot return `!`"));
             }
-            syn::ReturnType::Type(_, box Type::Tuple(t)) if t.elems.is_empty() => {
+            syn::ReturnType::Type(_, Type::Tuple(t)) if t.elems.is_empty() => {
                 return Err(input.error("logic functions must have a return type other than `()`"));
             }
             _ => {}

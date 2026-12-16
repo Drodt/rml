@@ -1,4 +1,4 @@
-#![feature(box_patterns)]
+#![feature(deref_patterns)]
 #![feature(iterator_try_collect)]
 
 //! Procedural (attribute) macros to specify Rust code.

@@ -1,5 +1,3 @@
-#![feature(allocator_api)]
-
 //! Procedural (attribute) macros to specify Rust code. Either generates
 //! additional specification functions, methods, and closures, or changes
 //! nothing at all, depending on whether --cfg rml is set. Do not set this

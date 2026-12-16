@@ -31,8 +31,8 @@ impl PpAnn for NoAnn {}
 impl Callbacks for ExtractSpec {
     fn config(&mut self, config: &mut Config) {
         config.override_queries = Some(|_, providers| {
-            providers.mir_built = |tcx, did| {
-                let mir = (rustc_interface::DEFAULT_QUERY_PROVIDERS.mir_built)(tcx, did);
+            providers.queries.mir_built = |tcx, did| {
+                let mir = (rustc_interface::DEFAULT_QUERY_PROVIDERS.queries.mir_built)(tcx, did);
                 let mut mir = mir.steal();
                 suppress_borrowck(tcx, did.to_def_id(), &mut mir);
                 tcx.alloc_steal_mir(mir)
@@ -44,10 +44,11 @@ impl Callbacks for ExtractSpec {
         c.sess.dcx().abort_if_errors();
 
         if self.opts.print_expanded {
-            // based on the implementation of rustc_driver::pretty::print_after_parsing
+            // based on the implementation of
+            // rustc_driver::pretty::print_after_parsing
             let sess = &c.sess;
-            let krate = &tcx.resolver_for_lowering().borrow().1;
-            let src_name = sess.io.input.source_name();
+            let krate = &tcx.resolver_for_lowering().1.borrow();
+            let src_name = sess.io.input.file_name(&c.sess);
             let src = sess
                 .source_map()
                 .get_source_file(&src_name)

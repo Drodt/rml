@@ -28,7 +28,7 @@ pub(crate) fn get_mut_ref_params(sig: &Signature) -> impl Iterator<Item = &FnArg
                 mutability: Some(_),
                 ..
             }) | FnArg::Typed(PatType {
-                ty: box Type::Reference(TypeReference {
+                ty: Type::Reference(TypeReference {
                     mutability: Some(_),
                     ..
                 }),

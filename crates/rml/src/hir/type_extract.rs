@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     HirInto,
-    hir::{DefId, DefKind, ty::AdtDef, visit::visit_const_arg},
+    hir::{DefId, DefKind, conversion::convert_adt_def, ty::AdtDef, visit::visit_const_arg},
 };
 
 pub fn extract_extra_info(
@@ -44,48 +44,54 @@ impl<'tcx> Collector<'tcx> {
         }
     }
 
-    /// Add every ADT in `ty`, including nested ones and the
-    /// `Self` type of any impl an `FnDef` belongs to.
+    /// Add every ADT in `ty`, including nested ones, the ones in the fields of
+    /// other ADTs, and the `Self` type of any impl an `FnDef` belongs to.
+    /// Hence, `adt_map` contains every ADT that any converted type refers to.
     fn collect_adts(&mut self, ty: rustc_middle::ty::Ty<'tcx>) {
-        for arg in ty.walk() {
-            let Some(t) = arg.as_type() else { continue };
-            match t.kind() {
-                TyKind::Adt(..) => self.insert_adt(t),
-                TyKind::FnDef(did, _) => self.collect_impl_self(did),
-                _ => {}
+        let mut todo = vec![ty];
+        while let Some(ty) = todo.pop() {
+            for arg in ty.walk() {
+                let Some(t) = arg.as_type() else { continue };
+                match t.kind() {
+                    TyKind::Adt(adt, _) => self.insert_adt(adt, &mut todo),
+                    TyKind::FnDef(did, _) => todo.extend(self.impl_self_ty(did)),
+                    _ => {}
+                }
             }
         }
     }
 
-    /// If `did` is an associated item of an impl, add the impl's self type.
-    fn collect_impl_self(&mut self, did: rustc_span::def_id::DefId) {
-        let Some(parent) = self.tcx.opt_parent(did) else {
-            return;
-        };
-        if matches!(
+    /// If `did` is an associated item of an impl, get the impl's self type.
+    fn impl_self_ty(&self, did: rustc_span::def_id::DefId) -> Option<rustc_middle::ty::Ty<'tcx>> {
+        let parent = self.tcx.opt_parent(did)?;
+        matches!(
             self.tcx.def_kind(parent),
             rustc_hir::def::DefKind::Impl { .. }
-        ) {
-            let self_ty = self
-                .tcx
-                .type_of(parent)
-                .instantiate_identity()
-                .skip_normalization();
-            self.collect_adts(self_ty);
-        }
+        )
+        .then(|| self.declared_ty(parent))
     }
 
-    fn insert_adt(&mut self, t: rustc_middle::ty::Ty<'tcx>) {
-        let TyKind::Adt(adt, _) = t.kind() else {
-            return;
-        };
+    /// Add `adt` and push the types of its fields to `todo`, unless we already
+    /// know `adt`.
+    fn insert_adt(
+        &mut self,
+        adt: rustc_middle::ty::AdtDef<'tcx>,
+        todo: &mut Vec<rustc_middle::ty::Ty<'tcx>>,
+    ) {
         let did: DefId = (&adt.did()).into();
         if self.adt_map.contains_key(&did) {
             return;
         }
-        if let Ty::Adt { def, .. } = (&t).hir_into(self.tcx) {
-            self.adt_map.insert(did, def);
-        }
+        self.adt_map.insert(did, convert_adt_def(&adt, self.tcx));
+        todo.extend(adt.all_fields().map(|f| self.declared_ty(f.did)));
+    }
+
+    /// The type of `did` without inserting any generic arguments.
+    fn declared_ty(&self, did: rustc_span::def_id::DefId) -> rustc_middle::ty::Ty<'tcx> {
+        self.tcx
+            .type_of(did)
+            .instantiate_identity()
+            .skip_normalization()
     }
 }
 

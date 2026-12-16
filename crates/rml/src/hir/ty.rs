@@ -16,8 +16,11 @@ pub enum Ty {
     Float {
         ty: FloatTy,
     },
+    /// A struct, enum, or union. Its definition is in [`Crate::adts`].
+    ///
+    /// [`Crate::adts`]: crate::hir::Crate::adts
     Adt {
-        def: AdtDef,
+        def_id: DefId,
         args: Vec<GenericTyArgKind>,
     },
     Foreign {
@@ -142,7 +145,7 @@ pub struct FieldIdx(pub u32);
 pub struct TyFieldDef {
     pub did: DefId,
     pub name: Symbol,
-    pub inst_ty: Ty,
+    /// The type as declared, i.e., without inserting any generic arguments.
     pub ty: Ty,
 }
 

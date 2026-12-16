@@ -2348,12 +2348,8 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Ty<'tcx>> for Ty {
             rustc_type_ir::TyKind::Float(float_ty) => Self::Float {
                 ty: (&float_ty).into(),
             },
-            // TODO: Recursive types (e.g., `struct L { n: Option<Box<L>> }`)
-            // overflow the stack here, because each `AdtDef` contains the full
-            // types of its fields. A simple `async fn` overflows, too (std's
-            // `RawWaker` is recursive).
             rustc_type_ir::TyKind::Adt(def, args) => Self::Adt {
-                def: convert_adt_def(&def, tcx, value),
+                def_id: (&def.did()).into(),
                 args: args.iter().map(|a| (&a).hir_into(tcx)).collect(),
             },
             rustc_type_ir::TyKind::Foreign(did) => Self::Foreign {
@@ -2430,16 +2426,15 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Ty<'tcx>> for Ty {
     }
 }
 
-fn convert_adt_def<'tcx>(
+pub(super) fn convert_adt_def<'tcx>(
     value: &rustc_middle::ty::AdtDef<'tcx>,
     tcx: TyCtxt<'tcx>,
-    ty: &rustc_middle::ty::Ty<'tcx>,
 ) -> AdtDef {
     let og_variants = value.variants();
     let mut variants = HashMap::with_capacity(og_variants.len());
     for idx in og_variants.indices() {
         let def = &og_variants[idx];
-        variants.insert(VariantIdx(idx.as_u32()), convert_variant_def(def, tcx, ty));
+        variants.insert(VariantIdx(idx.as_u32()), convert_variant_def(def, tcx));
     }
     let item = if value.did().is_local() {
         None
@@ -2459,13 +2454,12 @@ fn convert_adt_def<'tcx>(
 fn convert_variant_def<'tcx>(
     value: &rustc_middle::ty::VariantDef,
     tcx: TyCtxt<'tcx>,
-    ty: &rustc_middle::ty::Ty<'tcx>,
 ) -> VariantDef {
     let og_fields = &value.fields;
     let mut fields = HashMap::with_capacity(og_fields.len());
     for idx in og_fields.indices() {
         let def = &og_fields[idx];
-        fields.insert(FieldIdx(idx.as_u32()), convert_field_def(def, tcx, ty));
+        fields.insert(FieldIdx(idx.as_u32()), convert_field_def(def, tcx));
     }
     VariantDef {
         def_id: (&value.def_id).into(),
@@ -2479,18 +2473,10 @@ fn convert_variant_def<'tcx>(
     }
 }
 
-fn convert_field_def<'tcx>(
-    value: &rustc_middle::ty::FieldDef,
-    tcx: TyCtxt<'tcx>,
-    ty: &rustc_middle::ty::Ty<'tcx>,
-) -> TyFieldDef {
-    let rustc_middle::ty::TyKind::Adt(_, args) = ty.kind() else {
-        panic!("expected ADT")
-    };
+fn convert_field_def<'tcx>(value: &rustc_middle::ty::FieldDef, tcx: TyCtxt<'tcx>) -> TyFieldDef {
     TyFieldDef {
         did: (&value.did).into(),
         name: value.name.into(),
-        inst_ty: (&value.ty(tcx, args).skip_normalization()).hir_into(tcx),
         ty: (&tcx
             .type_of(value.did)
             .instantiate_identity()

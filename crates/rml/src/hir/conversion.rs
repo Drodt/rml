@@ -1079,9 +1079,7 @@ impl<'hir, A> FromHir<'hir, &'hir hir::Ty<'hir, A>> for HirTy {
             hir::TyKind::TraitAscription(_) => {
                 unsupported(tcx, value.span, "`impl Trait` types of local variables")
             }
-            hir::TyKind::FieldOf(..) => {
-                unsupported(tcx, value.span, "field representing types")
-            }
+            hir::TyKind::FieldOf(..) => unsupported(tcx, value.span, "field representing types"),
             hir::TyKind::View(..) => unsupported(tcx, value.span, "view types"),
             _ => {}
         }
@@ -1136,7 +1134,8 @@ impl<'hir, A> FromHir<'hir, &'hir hir::TyKind<'hir, A>> for HirTyKind {
                 ty: (*ty).hir_into(tcx),
                 pat: (*p).hir_into(tcx),
             },
-            // We report an error for these when converting the surrounding type.
+            // We report an error for these when converting the surrounding
+            // type.
             hir::TyKind::InferDelegation(_)
             | hir::TyKind::UnsafeBinder(_)
             | hir::TyKind::TraitAscription(_)
@@ -1776,7 +1775,8 @@ impl<'hir> FromHir<'hir, &'hir hir::ExprKind<'hir>> for ExprKind {
                 expr: (*e).hir_into(tcx),
                 span: (*span).into(),
             },
-            // We report an error for these when converting the surrounding expression.
+            // We report an error for these when converting the surrounding
+            // expression.
             hir::ExprKind::UnsafeBinderCast(..) | hir::ExprKind::RawHandle(_) => Self::Err,
             hir::ExprKind::Err(_) => Self::Err,
         }
@@ -2339,8 +2339,12 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Ty<'tcx>> for Ty {
         match value.kind() {
             rustc_type_ir::TyKind::Bool => Self::Bool,
             rustc_type_ir::TyKind::Char => Self::Char,
-            rustc_type_ir::TyKind::Int(int_ty) => Self::Int { ty: (&int_ty).into() },
-            rustc_type_ir::TyKind::Uint(uint_ty) => Self::Uint { ty: (&uint_ty).into() },
+            rustc_type_ir::TyKind::Int(int_ty) => Self::Int {
+                ty: (&int_ty).into(),
+            },
+            rustc_type_ir::TyKind::Uint(uint_ty) => Self::Uint {
+                ty: (&uint_ty).into(),
+            },
             rustc_type_ir::TyKind::Float(float_ty) => Self::Float {
                 ty: (&float_ty).into(),
             },
@@ -2408,7 +2412,8 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Ty<'tcx>> for Ty {
                 placeholder: p.into(),
             },
             rustc_type_ir::TyKind::Infer(_) => {
-                // panic!("Infer types should probably not be encountered at this point")
+                // panic!("Infer types should probably not be encountered at
+                // this point")
                 Self::Infer {}
             }
             rustc_type_ir::TyKind::UnsafeBinder(..) | rustc_type_ir::TyKind::View(..) => {
@@ -2482,7 +2487,11 @@ fn convert_field_def<'tcx>(
         did: (&value.did).into(),
         name: value.name.into(),
         inst_ty: (&value.ty(tcx, args).skip_normalization()).hir_into(tcx),
-        ty: (&tcx.type_of(value.did).instantiate_identity().skip_normalization()).hir_into(tcx),
+        ty: (&tcx
+            .type_of(value.did)
+            .instantiate_identity()
+            .skip_normalization())
+            .hir_into(tcx),
     }
 }
 

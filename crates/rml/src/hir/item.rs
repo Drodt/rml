@@ -38,8 +38,8 @@ pub enum ItemKind {
         sig: FnSig,
         generics: Generics,
         body: Body,
-        /// Whether the function actually has a body. If not, `body` is made up by
-        /// the compiler.
+        /// Whether the function actually has a body. If not, `body` is made up
+        /// by the compiler.
         has_body: bool,
         /// All cases of the specification.
         spec_cases: Vec<SpecCase>,

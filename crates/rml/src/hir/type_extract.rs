@@ -9,11 +9,7 @@ use super::{
 };
 use crate::{
     HirInto,
-    hir::{
-        DefId, DefKind,
-        ty::AdtDef,
-        visit::visit_const_arg,
-    },
+    hir::{DefId, DefKind, ty::AdtDef, visit::visit_const_arg},
 };
 
 pub fn extract_extra_info(
@@ -70,7 +66,11 @@ impl<'tcx> Collector<'tcx> {
             self.tcx.def_kind(parent),
             rustc_hir::def::DefKind::Impl { .. }
         ) {
-            let self_ty = self.tcx.type_of(parent).instantiate_identity().skip_normalization();
+            let self_ty = self
+                .tcx
+                .type_of(parent)
+                .instantiate_identity()
+                .skip_normalization();
             self.collect_adts(self_ty);
         }
     }
@@ -99,10 +99,12 @@ impl<'a, 'tcx> Visit<'a> for Collector<'tcx> {
 
         for (lid, def_res) in res.type_dependent_defs().items_in_stable_order() {
             if let Ok((kind, did)) = def_res {
-                let args = self.tcx.erase_and_anonymize_regions(res.node_args(rustc_hir::HirId {
-                    owner: id.hir_id.owner,
-                    local_id: lid,
-                }));
+                let args = self
+                    .tcx
+                    .erase_and_anonymize_regions(res.node_args(rustc_hir::HirId {
+                        owner: id.hir_id.owner,
+                        local_id: lid,
+                    }));
                 let ty_env = TypingEnv::post_analysis_no_rigid_aliases(self.tcx, id.hir_id.owner);
 
                 let hir_id = HirId {

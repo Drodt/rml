@@ -476,7 +476,10 @@ pub struct TyGenericParamDef {
 #[serde(tag = "serde_tag")]
 pub enum TyGenericParamDefKind {
     Lifetime,
-    Type { has_default: bool, synthetic: bool },
+    Type {
+        has_default: bool,
+        synthetic: bool,
+    },
     Const {
         has_default: bool,
         arg_pos: Option<u16>,

@@ -2437,11 +2437,7 @@ pub(super) fn convert_adt_def<'tcx>(
         let def = &og_variants[idx];
         variants.insert(VariantIdx(idx.as_u32()), convert_variant_def(def, tcx));
     }
-    let item = if value.did().is_local() {
-        None
-    } else {
-        Some(tcx.generics_of(value.did()).into())
-    };
+    let item = Some(tcx.generics_of(value.did()).into());
     AdtDef {
         did: (&value.did()).into(),
         variants,

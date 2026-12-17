@@ -1,4 +1,4 @@
-#![feature(box_patterns)]
+#![feature(deref_patterns)]
 #![feature(iterator_try_collect)]
 
 //! Procedural (attribute) macros to specify Rust code.
@@ -40,11 +40,9 @@ pub fn spec(attr: TS1, item: TS1) -> TS1 {
     let name_tag = format!("{}", quote! { #spec_name });
 
     match item {
-        ContractSubject::FnOrMethod(fn_or_meth) if fn_or_meth.is_trait_signature() => {
-            TS1::from(quote! {
-                #fn_or_meth
-            })
-        }
+        // TODO: This does not work for methods in an `impl Trait for Type`
+        // block. We put the generated spec functions next to the method, but
+        // there, rustc only allows members of the trait (error E0407).
         ContractSubject::FnOrMethod(fn_or_meth) => {
             let result = match fn_or_meth.sig.output {
                 ReturnType::Default => parse_quote! { result : () },

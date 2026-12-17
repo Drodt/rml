@@ -1,4 +1,4 @@
-#![feature(rustc_private, register_tool, box_patterns)]
+#![feature(rustc_private, register_tool, deref_patterns)]
 
 use rustc_middle::ty::TyCtxt;
 
@@ -6,6 +6,7 @@ extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_ast_ir;
 extern crate rustc_ast_pretty;
+extern crate rustc_attr_ir;
 extern crate rustc_driver;
 extern crate rustc_errors;
 extern crate rustc_hir;

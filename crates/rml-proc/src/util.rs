@@ -28,7 +28,7 @@ pub(crate) fn get_mut_ref_params(sig: &Signature) -> impl Iterator<Item = &FnArg
                 mutability: Some(_),
                 ..
             }) | FnArg::Typed(PatType {
-                ty: box Type::Reference(TypeReference {
+                ty: Type::Reference(TypeReference {
                     mutability: Some(_),
                     ..
                 }),
@@ -164,6 +164,12 @@ fn adapt_sig<'a>(
         match arg.clone() {
             FnArg::Receiver(mut r) => {
                 r.mutability = None;
+                // Without an explicit type, `ty` must match the shorthand.
+                if r.colon_token.is_none()
+                    && let Type::Reference(ty) = &mut *r.ty
+                {
+                    ty.mutability = None;
+                }
                 sig.inputs.push_value(FnArg::Receiver(r));
             }
             FnArg::Typed(mut a) => {

@@ -22,7 +22,7 @@ pub enum PatKind {
     Struct {
         path: QPath,
         fields: Vec<PatField>,
-        rest: bool,
+        rest: Option<Span>,
     },
     TupleStruct {
         path: QPath,
@@ -33,15 +33,9 @@ pub enum PatKind {
         pats: Vec<Pat>,
     },
     Never,
-    Path {
-        path: QPath,
-    },
     Tuple {
         pats: Vec<Pat>,
         dot_dot_pos: DotDotPos,
-    },
-    Box {
-        pat: Pat,
     },
     Deref {
         pat: Pat,
@@ -49,9 +43,6 @@ pub enum PatKind {
     Ref {
         pat: Pat,
         r#mut: bool,
-    },
-    Lit {
-        expr: Expr,
     },
     Range {
         lhs: Option<PatExpr>,
@@ -109,6 +100,5 @@ pub struct PatExpr {
 #[serde(tag = "serde_tag")]
 pub enum PatExprKind {
     Lit { lit: Lit, negated: bool },
-    ConstBlock { block: ConstBlock },
     Path { path: QPath },
 }

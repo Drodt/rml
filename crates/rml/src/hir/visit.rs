@@ -54,9 +54,24 @@ create_visitor_traits! {
   const_arg: ConstArg,
   anon_const: AnonConst,
   hir_ty: HirTy,
-  mut_hir_ty: MutHirTy,
-  bare_fn_hir_ty: BareFnHirTy,
-  fn_decl: FnDecl
+  ty_pat: TyPat,
+  fn_ptr_hir_ty: FnPtrHirTy,
+  fn_decl: FnDecl,
+  impl_item: ImplItem,
+  impl_item_kind: ImplItemKind,
+  trait_item: TraitItem,
+  trait_item_kind: TraitItemKind,
+  foreign_item: ForeignItem,
+  const_item_rhs: ConstItemRhs,
+  variant_data: VariantData,
+  generics: Generics,
+  generic_param: GenericParam,
+  generic_bound: GenericBound,
+  poly_trait_ref: PolyTraitRef,
+  generic_args: GenericArgs,
+  path_segment: PathSegment,
+  path: Path,
+  qpath: QPath
 }
 
 pub fn visit_mod<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Mod) {
@@ -76,26 +91,74 @@ pub fn visit_item_kind<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ItemKind) {
             ident: _,
         } => {}
         ItemKind::Use { .. } => {}
-        ItemKind::Static { body, .. } => {
+        ItemKind::Static { ty, body, .. } => {
+            v.visit_hir_ty(ty);
             v.visit_body(body);
         }
-        ItemKind::Const { body, .. } => {
-            v.visit_body(body);
+        ItemKind::Const {
+            ty, generics, rhs, ..
+        } => {
+            v.visit_generics(generics);
+            v.visit_hir_ty(ty);
+            v.visit_const_item_rhs(rhs);
         }
-        ItemKind::Fn { body, sig, .. } => {
+        ItemKind::Fn {
+            body,
+            sig,
+            generics,
+            ..
+        } => {
+            v.visit_generics(generics);
             v.visit_fn_decl(&sig.decl);
             v.visit_body(body);
         }
         ItemKind::Mod { r#mod: m, .. } => v.visit_mod(m),
-        ItemKind::TyAlias { .. } => {}
-        ItemKind::Enum { .. } => {}
-        ItemKind::Struct { .. } => {}
-        ItemKind::Union { .. } => {}
-        ItemKind::Trait { .. } => {}
-        ItemKind::TraitAlias { .. } => {}
+        ItemKind::TyAlias { ty, generics, .. } => {
+            v.visit_generics(generics);
+            v.visit_hir_ty(ty);
+        }
+        ItemKind::Enum { def, generics, .. } => {
+            v.visit_generics(generics);
+            for variant in &def.variants {
+                v.visit_variant_data(&variant.data);
+                if let Some(c) = &variant.disr_expr {
+                    v.visit_anon_const(c);
+                }
+            }
+        }
+        ItemKind::Struct { data, generics, .. } | ItemKind::Union { data, generics, .. } => {
+            v.visit_generics(generics);
+            v.visit_variant_data(data);
+        }
+        ItemKind::Trait {
+            generics,
+            bounds,
+            items,
+            ..
+        } => {
+            v.visit_generics(generics);
+            for b in bounds {
+                v.visit_generic_bound(b);
+            }
+            for i in items {
+                v.visit_trait_item(i);
+            }
+        }
+        ItemKind::TraitAlias {
+            generics, bounds, ..
+        } => {
+            v.visit_generics(generics);
+            for b in bounds {
+                v.visit_generic_bound(b);
+            }
+        }
         ItemKind::Impl { r#impl: i } => v.visit_impl(i),
         ItemKind::Macro { .. } => {}
-        ItemKind::ForeignMod => {}
+        ItemKind::ForeignMod { items, .. } => {
+            for i in items {
+                v.visit_foreign_item(i);
+            }
+        }
         ItemKind::GlobalAsm => {}
     }
 }
@@ -119,8 +182,14 @@ pub fn visit_pat<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Pat) {
                 v.visit_pat(p);
             }
         }
-        PatKind::Struct { .. } => {}
-        PatKind::TupleStruct { pats, .. } => {
+        PatKind::Struct { path, fields, .. } => {
+            v.visit_qpath(path);
+            for f in fields {
+                v.visit_pat(&f.pat);
+            }
+        }
+        PatKind::TupleStruct { path, pats, .. } => {
+            v.visit_qpath(path);
             for p in pats {
                 v.visit_pat(p);
             }
@@ -131,16 +200,13 @@ pub fn visit_pat<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Pat) {
             }
         }
         PatKind::Never => {}
-        PatKind::Path { .. } => {}
         PatKind::Tuple { pats, .. } => {
             for p in pats {
                 v.visit_pat(p);
             }
         }
-        PatKind::Box { pat } => v.visit_pat(pat),
         PatKind::Deref { pat } => v.visit_pat(pat),
         PatKind::Ref { pat, .. } => v.visit_pat(pat),
-        PatKind::Lit { expr } => v.visit_expr(expr),
         PatKind::Range { lhs, rhs, .. } => {
             if let Some(e) = lhs {
                 v.visit_pat_expr(e);
@@ -161,7 +227,7 @@ pub fn visit_pat<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Pat) {
             }
         }
         PatKind::Err => {}
-        PatKind::Missing => todo!(),
+        PatKind::Missing => {}
         PatKind::Expr { expr } => v.visit_pat_expr(expr),
         PatKind::Guard { pat, guard } => {
             v.visit_pat(pat);
@@ -170,7 +236,16 @@ pub fn visit_pat<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Pat) {
     }
 }
 
-pub fn visit_impl<'a, V: Visit<'a> + ?Sized>(_v: &mut V, _x: &'a Impl) {}
+pub fn visit_impl<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Impl) {
+    v.visit_generics(&x.generics);
+    if let Some(t) = &x.of_trait {
+        v.visit_path(&t.trait_ref.path);
+    }
+    v.visit_hir_ty(&x.self_ty);
+    for i in &x.items {
+        v.visit_impl_item(i);
+    }
+}
 
 pub fn visit_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Expr) {
     match x.kind.as_ref() {
@@ -186,7 +261,13 @@ pub fn visit_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Expr) {
                 v.visit_expr(e);
             }
         }
-        ExprKind::MethodCall { callee, args, .. } => {
+        ExprKind::MethodCall {
+            segment,
+            callee,
+            args,
+            ..
+        } => {
+            v.visit_path_segment(segment);
             v.visit_expr(callee);
             for e in args {
                 v.visit_expr(e);
@@ -209,8 +290,9 @@ pub fn visit_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Expr) {
             v.visit_expr(expr);
             v.visit_hir_ty(ty);
         }
-        ExprKind::Type { expr, .. } => {
+        ExprKind::Type { expr, ty } => {
             v.visit_expr(expr);
+            v.visit_hir_ty(ty);
         }
         ExprKind::DropTemps { expr } => {
             v.visit_expr(expr);
@@ -259,7 +341,7 @@ pub fn visit_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Expr) {
             v.visit_expr(base);
             v.visit_expr(idx);
         }
-        ExprKind::Path { .. } => {}
+        ExprKind::Path { path } => v.visit_qpath(path),
         ExprKind::AddrOf { expr, .. } => {
             v.visit_expr(expr);
         }
@@ -276,10 +358,13 @@ pub fn visit_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Expr) {
         }
         ExprKind::Become { expr } => v.visit_expr(expr),
         ExprKind::InlineAsm => {}
-        ExprKind::OffsetOf { .. } => {}
+        ExprKind::OffsetOf { ty, .. } => v.visit_hir_ty(ty),
         ExprKind::Struct {
-            fields, tail: rest, ..
+            path,
+            fields,
+            tail: rest,
         } => {
+            v.visit_qpath(path);
             for f in fields {
                 v.visit_expr_field(f);
             }
@@ -295,7 +380,7 @@ pub fn visit_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Expr) {
             v.visit_expr(expr);
         }
         ExprKind::Err => {}
-        ExprKind::Use { .. } => todo!(),
+        ExprKind::Use { expr, .. } => v.visit_expr(expr),
     }
 }
 
@@ -329,6 +414,10 @@ pub fn visit_arm<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Arm) {
 }
 
 pub fn visit_closure<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Closure) {
+    for p in &x.bound_generic_params {
+        v.visit_generic_param(p);
+    }
+    v.visit_fn_decl(&x.fn_decl);
     v.visit_body(&x.body);
 }
 
@@ -353,21 +442,47 @@ pub fn visit_let_stmt<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a LetStmt) {
     if let Some(e) = &x.init {
         v.visit_expr(e);
     }
+    if let Some(b) = &x.els {
+        v.visit_block(b);
+    }
 }
 
 pub fn visit_pat_expr<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a PatExpr) {
     match &x.kind {
         PatExprKind::Lit { .. } => {}
-        PatExprKind::ConstBlock { block: cb } => v.visit_body(&cb.body),
-        PatExprKind::Path { .. } => {}
+        PatExprKind::Path { path } => v.visit_qpath(path),
     }
 }
 
 pub fn visit_const_arg<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ConstArg) {
     match &x.kind {
-        ConstArgKind::Path { .. } => {}
+        ConstArgKind::Tup { args } => {
+            for a in args {
+                v.visit_const_arg(a);
+            }
+        }
+        ConstArgKind::Path { path } => v.visit_qpath(path),
         ConstArgKind::Anon { ac } => v.visit_anon_const(ac),
-        ConstArgKind::Infer { .. } => {}
+        ConstArgKind::Struct { path, fields } => {
+            v.visit_qpath(path);
+            for f in fields {
+                v.visit_const_arg(&f.expr);
+            }
+        }
+        ConstArgKind::TupleCall { path, args } => {
+            v.visit_qpath(path);
+            for a in args {
+                v.visit_const_arg(a);
+            }
+        }
+        ConstArgKind::Array { array } => {
+            for a in &array.elems {
+                v.visit_const_arg(a);
+            }
+        }
+        ConstArgKind::Error => {}
+        ConstArgKind::Infer => {}
+        ConstArgKind::Literal { .. } => {}
     }
 }
 
@@ -377,39 +492,61 @@ pub fn visit_anon_const<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a AnonConst) 
 
 pub fn visit_hir_ty<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a HirTy) {
     match &*x.kind {
-        HirTyKind::InferDelegation { .. } => todo!(),
         HirTyKind::Slice { ty } => v.visit_hir_ty(ty),
         HirTyKind::Array { ty, len } => {
             v.visit_hir_ty(ty);
             v.visit_const_arg(len);
         }
-        HirTyKind::Ptr { ty } => v.visit_mut_hir_ty(ty),
-        HirTyKind::Ref { ty, .. } => v.visit_mut_hir_ty(ty),
-        HirTyKind::BareFn { ty } => v.visit_bare_fn_hir_ty(ty),
+        HirTyKind::Ptr { ty, .. } => v.visit_hir_ty(ty),
+        HirTyKind::Ref { ty, .. } => v.visit_hir_ty(ty),
+        HirTyKind::FnPtr { ty } => v.visit_fn_ptr_hir_ty(ty),
         HirTyKind::Never => {}
         HirTyKind::Tup { tys } => {
             for ty in tys {
                 v.visit_hir_ty(ty);
             }
         }
-        HirTyKind::AnonAdt { .. } => todo!(),
-        HirTyKind::Path { .. } => {}
-        HirTyKind::TraitObject { .. } => todo!(),
-        HirTyKind::Typeof { r#const } => v.visit_anon_const(r#const),
+        HirTyKind::Path { path } => v.visit_qpath(path),
+        HirTyKind::OpaqueDef { ty } => {
+            for b in &ty.bounds {
+                v.visit_generic_bound(b);
+            }
+        }
+        HirTyKind::TraitObject { refs, .. } => {
+            for r in refs {
+                v.visit_poly_trait_ref(r);
+            }
+        }
         HirTyKind::Infer => {}
         HirTyKind::Err => {}
-        HirTyKind::Pat { ty, .. } => v.visit_hir_ty(ty),
-        HirTyKind::OpaqueDef => todo!(),
+        HirTyKind::Pat { ty, pat } => {
+            v.visit_hir_ty(ty);
+            v.visit_ty_pat(pat);
+        }
     };
 }
 
-pub fn visit_mut_hir_ty<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a MutHirTy) {
-    v.visit_hir_ty(&x.ty);
+pub fn visit_ty_pat<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a TyPat) {
+    match &x.kind {
+        TyPatKind::Range { start, end } => {
+            v.visit_const_arg(start);
+            v.visit_const_arg(end);
+        }
+        TyPatKind::NotNull => {}
+        TyPatKind::Or { pats } => {
+            for p in pats {
+                v.visit_ty_pat(p);
+            }
+        }
+        TyPatKind::Err => {}
+    }
 }
 
-pub fn visit_bare_fn_hir_ty<'a, V: Visit<'a> + ?Sized>(_v: &mut V, _x: &'a BareFnHirTy) {
-    // TODO: Generic params?
-    // FnDecl?
+pub fn visit_fn_ptr_hir_ty<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a FnPtrHirTy) {
+    for p in &x.generic_params {
+        v.visit_generic_param(p);
+    }
+    v.visit_fn_decl(&x.decl);
 }
 
 pub fn visit_fn_decl<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a FnDecl) {
@@ -419,5 +556,197 @@ pub fn visit_fn_decl<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a FnDecl) {
 
     if let FnRetTy::Return { ty } = &x.output {
         v.visit_hir_ty(ty);
+    }
+}
+
+pub fn visit_impl_item<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ImplItem) {
+    v.visit_generics(&x.generics);
+    v.visit_impl_item_kind(&x.kind);
+}
+
+pub fn visit_impl_item_kind<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ImplItemKind) {
+    match x {
+        ImplItemKind::Const { ty, rhs } => {
+            v.visit_hir_ty(ty);
+            v.visit_const_item_rhs(rhs);
+        }
+        ImplItemKind::Fn { sig, body, .. } => {
+            v.visit_fn_decl(&sig.decl);
+            v.visit_body(body);
+        }
+        ImplItemKind::Type { ty } => {
+            v.visit_hir_ty(ty);
+        }
+    }
+}
+
+pub fn visit_trait_item<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a TraitItem) {
+    v.visit_generics(&x.generics);
+    v.visit_trait_item_kind(&x.kind);
+}
+
+pub fn visit_trait_item_kind<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a TraitItemKind) {
+    match x {
+        TraitItemKind::Const { ty, rhs } => {
+            v.visit_hir_ty(ty);
+            if let Some(rhs) = rhs {
+                v.visit_const_item_rhs(rhs);
+            }
+        }
+        TraitItemKind::Fn { sig, trait_fn, .. } => {
+            v.visit_fn_decl(&sig.decl);
+            match trait_fn {
+                // Without a body, there is nothing to find types for.
+                TraitFn::Required { .. } => {}
+                TraitFn::Provided { body } => v.visit_body(body),
+            }
+        }
+        TraitItemKind::Type { bounds, ty } => {
+            for b in bounds {
+                v.visit_generic_bound(b);
+            }
+            if let Some(ty) = ty {
+                v.visit_hir_ty(ty);
+            }
+        }
+    }
+}
+
+pub fn visit_foreign_item<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ForeignItem) {
+    match &x.kind {
+        ForeignItemKind::Fn { sig, generics, .. } => {
+            v.visit_generics(generics);
+            v.visit_fn_decl(&sig.decl);
+        }
+        ForeignItemKind::Static { ty, .. } => v.visit_hir_ty(ty),
+        ForeignItemKind::Type => {}
+    }
+}
+
+pub fn visit_const_item_rhs<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a ConstItemRhs) {
+    match x {
+        ConstItemRhs::Body { body } => v.visit_body(body),
+        ConstItemRhs::Direct { arg } => v.visit_const_arg(arg),
+    }
+}
+
+pub fn visit_variant_data<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a VariantData) {
+    let fields = match x {
+        VariantData::Struct { fields, .. } => fields,
+        VariantData::Tuple { def, .. } => def,
+        VariantData::Unit { .. } => return,
+    };
+    for f in fields {
+        v.visit_hir_ty(&f.ty);
+        if let Some(c) = &f.default {
+            v.visit_anon_const(c);
+        }
+    }
+}
+
+pub fn visit_generics<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Generics) {
+    for p in &x.params {
+        v.visit_generic_param(p);
+    }
+    for p in &x.predicates {
+        let bounds = match &p.kind {
+            WherePredicateKind::Bound(b) => {
+                for p in &b.bound_generic_params {
+                    v.visit_generic_param(p);
+                }
+                v.visit_hir_ty(&b.bounded_ty);
+                &b.bounds
+            }
+            WherePredicateKind::Region(r) => &r.bounds,
+        };
+        for b in bounds {
+            v.visit_generic_bound(b);
+        }
+    }
+}
+
+pub fn visit_generic_param<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a GenericParam) {
+    match &x.kind {
+        GenericParamKind::Lifetime { .. } => {}
+        GenericParamKind::Type { default, .. } => {
+            if let Some(ty) = default {
+                v.visit_hir_ty(ty);
+            }
+        }
+        GenericParamKind::Const { ty, default, .. } => {
+            v.visit_hir_ty(ty);
+            if let Some(c) = default {
+                v.visit_const_arg(c);
+            }
+        }
+    }
+}
+
+pub fn visit_generic_bound<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a GenericBound) {
+    match x {
+        GenericBound::Trait { trait_ref } => v.visit_poly_trait_ref(trait_ref),
+        GenericBound::Outlives { .. } => {}
+        GenericBound::Use { .. } => {}
+    }
+}
+
+pub fn visit_poly_trait_ref<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a PolyTraitRef) {
+    for p in &x.bound_generic_params {
+        v.visit_generic_param(p);
+    }
+    v.visit_path(&x.trait_ref.path);
+}
+
+pub fn visit_generic_args<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a GenericArgs) {
+    for a in &x.args {
+        match a {
+            GenericArg::Lifetime { .. } => {}
+            GenericArg::Type { ty } => v.visit_hir_ty(ty),
+            GenericArg::Const { c } => v.visit_const_arg(c),
+            GenericArg::Infer { .. } => {}
+        }
+    }
+    for c in &x.constraints {
+        v.visit_generic_args(&c.gen_args);
+        match &c.kind {
+            AssocItemConstraintKind::Equality {
+                term: Term::Ty { ty },
+            } => v.visit_hir_ty(ty),
+            AssocItemConstraintKind::Equality {
+                term: Term::Const { c },
+            } => v.visit_const_arg(c),
+            AssocItemConstraintKind::Bound { bounds } => {
+                for b in bounds {
+                    v.visit_generic_bound(b);
+                }
+            }
+        }
+    }
+}
+
+pub fn visit_path_segment<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a PathSegment) {
+    if let Some(args) = &x.args {
+        v.visit_generic_args(args);
+    }
+}
+
+pub fn visit_path<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a Path) {
+    for s in &x.segments {
+        v.visit_path_segment(s);
+    }
+}
+
+pub fn visit_qpath<'a, V: Visit<'a> + ?Sized>(v: &mut V, x: &'a QPath) {
+    match x {
+        QPath::Resolved { ty, path } => {
+            if let Some(ty) = ty {
+                v.visit_hir_ty(ty);
+            }
+            v.visit_path(path);
+        }
+        QPath::TypeRelative { ty, seg } => {
+            v.visit_hir_ty(ty);
+            v.visit_path_segment(seg);
+        }
     }
 }

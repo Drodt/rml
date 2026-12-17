@@ -9,33 +9,34 @@ use rustc_ast::{
     Mutability, StrStyle, TraitObjectSyntax, UintTy,
 };
 use rustc_hir::{
-    AngleBrackets, AnonConst, Arm, BareFnTy, BinOp, BinOpKind, Block, BlockCheckMode, Body,
-    Closure, ClosureBinder, ConstArg, ConstArgKind, ConstBlock, Constness, DotDotPos, Expr,
-    ExprField, ExprKind, FnDecl, FnRetTy, GenericArg, GenericArgs, GenericArgsParentheses,
-    GenericBound, GenericParam, GenericParamKind, GenericParamSource, ImplicitSelfKind, InferArg,
-    LetExpr, LetStmt, Lifetime, LifetimeKind, LifetimeParamKind, LifetimeSource, LifetimeSyntax,
-    Lit, MatchSource, MutTy, OpaqueTy, Param, ParamName, Pat, PatExpr, PatExprKind, PatField,
-    PatKind, Path, PathSegment, PolyTraitRef, PrimTy, QPath, RangeEnd, Stmt, StmtKind,
-    StructTailExpr, TraitRef, Ty, TyKind, TyPat, TyPatKind, UnOp, UnsafeSource,
-    def::{CtorKind, CtorOf, DefKind, NonMacroAttrKind, Res},
+    AngleBrackets, AnonConst, Arm, BinOp, BinOpKind, Block, BlockCheckMode, Body, Closure,
+    ClosureBinder, ConstArg, ConstArgExprField, ConstArgKind, ConstBlock, Constness, DotDotPos,
+    Expr, ExprField, ExprKind, FnDecl, FnPtrTy, FnRetTy, GenericArg, GenericArgs,
+    GenericArgsParentheses, GenericBound, GenericParam, GenericParamKind, GenericParamSource,
+    ImplicitSelfKind, InferArg, InferDelegation, LetExpr, LetStmt, Lifetime, LifetimeKind,
+    LifetimeParamKind, LifetimeSource, LifetimeSyntax, Lit, MatchSource, OpaqueTy, Param,
+    ParamName, Pat, PatExpr, PatExprKind, PatField, PatKind, Path, PathSegment, PolyTraitRef,
+    PrimTy, QPath, RangeEnd, Stmt, StmtKind, StructTailExpr, TraitRef, Ty, TyKind, TyPat,
+    TyPatKind, UnOp, UnsafeSource,
+    def::{CtorKind, CtorOf, DefKind, MacroKinds, NonMacroAttrKind, Res},
 };
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{MacroKind, Symbol};
 
 use super::{
     HirTerm, PatTerm, PatTermKind, QuantorKind, QuantorParam, StructTailTerm, Term, TermAbi,
-    TermAngleBrackets, TermAnonConst, TermArm, TermBareFnTy, TermBinOp, TermBinOpKind,
-    TermBindingMode, TermBlock, TermBlockCheckMode, TermBody, TermBorrowKind, TermByRef,
-    TermCaptureBy, TermClosure, TermClosureBinder, TermConstArg, TermConstArgKind, TermConstBlock,
+    TermAngleBrackets, TermAnonConst, TermArm, TermBinOp, TermBinOpKind, TermBindingMode,
+    TermBlock, TermBlockCheckMode, TermBody, TermBorrowKind, TermByRef, TermCaptureBy, TermClosure,
+    TermClosureBinder, TermConstArg, TermConstArgField, TermConstArgKind, TermConstBlock,
     TermConstness, TermCtorKind, TermCtorOf, TermDefKind, TermDotDotPos, TermField, TermFloatTy,
-    TermFnDecl, TermFnRetTy, TermGenericArg, TermGenericArgs, TermGenericArgsParentheses,
-    TermGenericBound, TermGenericParam, TermGenericParamKind, TermGenericParamSource,
-    TermImplicitSelfKind, TermInferArg, TermIntTy, TermKind, TermLet, TermLetStmt, TermLifetime,
-    TermLifetimeKind, TermLifetimeParamKind, TermLifetimeSource, TermLifetimeSyntax, TermLit,
-    TermLitFloatType, TermLitIntType, TermLitKind, TermMacroKind, TermMatchSource, TermMutTy,
-    TermMutability, TermNonMacroAttrKind, TermOpaqueTy, TermParam, TermParamName, TermPat,
-    TermPatField, TermPatKind, TermPath, TermPathSegment, TermPolyTraitRef, TermPrimTy, TermQPath,
-    TermRangeEnd, TermRes, TermStmt, TermStmtKind, TermStrStyle, TermTraitObjectSyntax,
+    TermFnDecl, TermFnPtrTy, TermFnRetTy, TermGenericArg, TermGenericArgs,
+    TermGenericArgsParentheses, TermGenericBound, TermGenericParam, TermGenericParamKind,
+    TermGenericParamSource, TermImplicitSelfKind, TermInferArg, TermIntTy, TermKind, TermLet,
+    TermLetStmt, TermLifetime, TermLifetimeKind, TermLifetimeParamKind, TermLifetimeSource,
+    TermLifetimeSyntax, TermLit, TermLitFloatType, TermLitIntType, TermLitKind, TermMacroKind,
+    TermMatchSource, TermMutability, TermNonMacroAttrKind, TermOpaqueTy, TermParam, TermParamName,
+    TermPat, TermPatField, TermPatKind, TermPath, TermPathSegment, TermPolyTraitRef, TermPrimTy,
+    TermQPath, TermRangeEnd, TermRes, TermStmt, TermStmtKind, TermStrStyle, TermTraitObjectSyntax,
     TermTraitRef, TermTy, TermTyKind, TermTyPat, TermTyPatKind, TermUintTy, TermUnOp,
     TermUnsafeSource,
 };
@@ -204,7 +205,7 @@ impl<'tcx> FromHir<'tcx, ExprKind<'tcx>> for TermKind {
                 op: op.into(),
                 child: Box::new(expr.hir_into(tcx)),
             },
-            ExprKind::Lit(lit) => Self::Lit { lit: lit.into() },
+            ExprKind::Lit(lit) => Self::Lit { lit: (&lit).into() },
             ExprKind::Cast(expr, ty) => Self::Cast {
                 term: Box::new(expr.hir_into(tcx)),
                 ty: ty.hir_into(tcx),
@@ -262,7 +263,7 @@ impl<'tcx> FromHir<'tcx, ExprKind<'tcx>> for TermKind {
 impl<'tcx> FromHir<'tcx, StructTailExpr<'tcx>> for StructTailTerm {
     fn from_hir(value: StructTailExpr<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         match value {
-            StructTailExpr::None => StructTailTerm::None,
+            StructTailExpr::None | StructTailExpr::NoneWithError(_) => StructTailTerm::None,
             StructTailExpr::Base(expr) => StructTailTerm::Base(Box::new(expr.hir_into(tcx))),
             StructTailExpr::DefaultFields(span) => StructTailTerm::DefaultFields(span.into()),
         }
@@ -274,6 +275,7 @@ impl From<BorrowKind> for TermBorrowKind {
         match value {
             BorrowKind::Ref => Self::Ref,
             BorrowKind::Raw => Self::Raw,
+            BorrowKind::Pin => Self::Pin,
         }
     }
 }
@@ -345,7 +347,7 @@ impl From<ClosureBinder> for TermClosureBinder {
 impl From<Constness> for TermConstness {
     fn from(value: Constness) -> Self {
         match value {
-            Constness::Const => Self::Const,
+            Constness::Const { .. } => Self::Const,
             Constness::NotConst => Self::NotConst,
         }
     }
@@ -370,9 +372,9 @@ impl<'tcx> FromHir<'tcx, &'tcx FnDecl<'tcx>> for TermFnDecl {
         Self {
             inputs: value.inputs.iter().map(|i| i.hir_into(tcx)).collect(),
             output: value.output.hir_into(tcx),
-            c_variadic: value.c_variadic,
-            implicit_self: value.implicit_self.into(),
-            lifetime_elision_allowed: value.lifetime_elision_allowed,
+            c_variadic: value.c_variadic(),
+            implicit_self: value.implicit_self().into(),
+            lifetime_elision_allowed: value.lifetime_elision_allowed(),
         }
     }
 }
@@ -511,7 +513,7 @@ impl<'tcx> FromHir<'tcx, PatKind<'tcx>> for TermPatKind {
             PatKind::Struct(qp, fields, rest) => Self::Struct {
                 path: qp.hir_into(tcx),
                 fields: fields.iter().map(|f| f.hir_into(tcx)).collect(),
-                rest,
+                rest: rest.map(Into::into),
             },
             PatKind::TupleStruct(qp, elems, ddp) => Self::TupleStruct {
                 path: qp.hir_into(tcx),
@@ -525,11 +527,8 @@ impl<'tcx> FromHir<'tcx, PatKind<'tcx>> for TermPatKind {
                 pats: pats.iter().map(|p| p.hir_into(tcx)).collect(),
                 dot_dot_pos: ddp.into(),
             },
-            PatKind::Box(p) => Self::Box {
-                pat: Box::new(p.hir_into(tcx)),
-            },
-            PatKind::Ref(p, m) => Self::Ref {
-                pat: Box::new(p.hir_into(tcx)),
+            PatKind::Ref(pat, _, m) => Self::Ref {
+                pat: Box::new(pat.hir_into(tcx)),
                 mutability: m.into(),
             },
             PatKind::Range(from, to, re) => Self::Range {
@@ -573,10 +572,9 @@ impl<'tcx> FromHir<'tcx, PatExprKind<'tcx>> for PatTermKind {
     fn from_hir(value: PatExprKind<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         match value {
             PatExprKind::Lit { lit, negated } => Self::Lit {
-                lit: lit.into(),
+                lit: (&lit).into(),
                 negated,
             },
-            PatExprKind::ConstBlock(const_block) => Self::ConstBlock(const_block.hir_into(tcx)),
             PatExprKind::Path(qpath) => Self::Path(qpath.hir_into(tcx)),
         }
     }
@@ -631,8 +629,8 @@ impl From<RangeEnd> for TermRangeEnd {
 impl From<ByRef> for TermByRef {
     fn from(value: ByRef) -> Self {
         match value {
-            ByRef::Yes(Mutability::Mut) => Self::Yes { r#mut: true },
-            ByRef::Yes(Mutability::Not) => Self::Yes { r#mut: false },
+            ByRef::Yes(_, Mutability::Mut) => Self::Yes { r#mut: true },
+            ByRef::Yes(_, Mutability::Not) => Self::Yes { r#mut: false },
             ByRef::No => Self::No,
         }
     }
@@ -670,14 +668,16 @@ impl<'tcx, A> FromHir<'tcx, &'tcx TyKind<'tcx, A>> for TermTyKind {
                 ty: Box::new((*ty).hir_into(tcx)),
                 len: Box::new((*len).hir_into(tcx)),
             },
-            TyKind::Ptr(mty) => Self::Ptr {
-                ty: Box::new((*mty).hir_into(tcx)),
+            TyKind::Ptr(ty, m) => Self::Ptr {
+                ty: Box::new((*ty).hir_into(tcx)),
+                r#mut: matches!(m, Mutability::Mut),
             },
-            TyKind::Ref(l, mty) => Self::Ref {
+            TyKind::Ref(l, ty, m) => Self::Ref {
                 lifetime: (*l).into(),
-                ty: Box::new((*mty).hir_into(tcx)),
+                ty: Box::new((*ty).hir_into(tcx)),
+                r#mut: matches!(m, Mutability::Mut),
             },
-            TyKind::BareFn(f) => Self::BareFn {
+            TyKind::FnPtr(f) => Self::FnPtr {
                 ty: (*f).hir_into(tcx),
             },
             TyKind::Never => Self::Never,
@@ -695,14 +695,22 @@ impl<'tcx, A> FromHir<'tcx, &'tcx TyKind<'tcx, A>> for TermTyKind {
                 lifetime: tagged.pointer().into(),
                 syntax: tagged.tag().into(),
             },
-            TyKind::Typeof(c) => Self::Typeof {
-                r#const: Box::new((*c).hir_into(tcx)),
-            },
             TyKind::Infer(..) => Self::Infer,
-            TyKind::InferDelegation(did, _) => Self::InferDelegation { def_id: did.into() },
+            TyKind::InferDelegation(InferDelegation::DefId(did) | InferDelegation::Sig(did, _)) => {
+                Self::InferDelegation { def_id: did.into() }
+            }
             TyKind::Pat(ty, pat) => Self::Pat {
                 ty: Box::new((*ty).hir_into(tcx)),
                 pat: (*pat).hir_into(tcx),
+            },
+            TyKind::FieldOf(ty, path) => Self::FieldOf {
+                ty: Box::new((*ty).hir_into(tcx)),
+                variant: path.variant.map(Into::into),
+                field: path.field.into(),
+            },
+            TyKind::View(ty, fields) => Self::View {
+                ty: Box::new((*ty).hir_into(tcx)),
+                fields: fields.iter().map(|f| (*f).into()).collect(),
             },
             TyKind::Err(_) => unreachable!(),
             TyKind::UnsafeBinder(_unsafe_binder_ty) => todo!(),
@@ -731,7 +739,7 @@ impl<'tcx> FromHir<'tcx, &'tcx TyPatKind<'tcx>> for TermTyPatKind {
             TyPatKind::Or(thin_vec) => Self::Or {
                 pats: thin_vec.iter().map(|p| p.hir_into(tcx)).collect(),
             },
-            TyPatKind::Err(_) => Self::Err,
+            TyPatKind::Err(_) | TyPatKind::NotNull => Self::Err,
         }
     }
 }
@@ -746,17 +754,8 @@ impl<'tcx> FromHir<'tcx, &'tcx OpaqueTy<'tcx>> for TermOpaqueTy {
     }
 }
 
-impl<'tcx> FromHir<'tcx, MutTy<'tcx>> for TermMutTy {
-    fn from_hir(value: MutTy<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
-        Self {
-            ty: value.ty.hir_into(tcx),
-            mutbl: value.mutbl.into(),
-        }
-    }
-}
-
-impl<'tcx> FromHir<'tcx, &'tcx BareFnTy<'tcx>> for TermBareFnTy {
-    fn from_hir(value: &'tcx BareFnTy<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
+impl<'tcx> FromHir<'tcx, &'tcx FnPtrTy<'tcx>> for TermFnPtrTy {
+    fn from_hir(value: &'tcx FnPtrTy<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         Self {
             abi: value.abi.into(),
             generic_params: value
@@ -791,17 +790,22 @@ impl From<ExternAbi> for TermAbi {
             ExternAbi::Msp430Interrupt => Self::Msp430Interrupt,
             ExternAbi::X86Interrupt => Self::X86Interrupt,
             ExternAbi::EfiApi => Self::EfiApi,
-            ExternAbi::AvrInterrupt => Self::AvrNonBlockingInterrupt,
+            ExternAbi::AvrInterrupt => Self::AvrInterrupt,
             ExternAbi::AvrNonBlockingInterrupt => Self::AvrNonBlockingInterrupt,
-            ExternAbi::CCmseNonSecureCall => Self::CCmseNonSecureCall,
+            ExternAbi::CmseNonSecureCall => Self::CmseNonSecureCall,
             ExternAbi::System { unwind } => Self::System { unwind },
             ExternAbi::RustCall => Self::RustCall,
-            ExternAbi::Unadjusted => Self::Unadjusted,
             ExternAbi::RustCold => Self::RustCold,
+            ExternAbi::RustInvalid => Self::RustInvalid,
+            ExternAbi::RustPreserveNone => Self::RustPreserveNone,
+            ExternAbi::RustTail => Self::RustTail,
+            ExternAbi::LlvmIntrinsic => Self::LlvmIntrinsic,
+            ExternAbi::Custom => Self::Custom,
+            ExternAbi::Swift => Self::Swift,
             ExternAbi::RiscvInterruptM => Self::RiscvInterruptM,
             ExternAbi::RiscvInterruptS => Self::RiscvInterruptS,
             ExternAbi::GpuKernel => Self::GpuKernel,
-            ExternAbi::CCmseNonSecureEntry => Self::CCmseNonSecureEntry,
+            ExternAbi::CmseNonSecureEntry => Self::CmseNonSecureEntry,
         }
     }
 }
@@ -810,7 +814,6 @@ impl From<TraitObjectSyntax> for TermTraitObjectSyntax {
     fn from(value: TraitObjectSyntax) -> Self {
         match value {
             TraitObjectSyntax::Dyn => Self::Dyn,
-            TraitObjectSyntax::DynStar => Self::DynStar,
             TraitObjectSyntax::None => Self::None,
         }
     }
@@ -876,12 +879,12 @@ impl<'tcx> From<&'tcx LitKind> for TermLitKind {
                 symbol: (*sym).into(),
                 style: style.into(),
             },
-            LitKind::ByteStr(sl, style) => Self::ByteStr {
-                bytes: sl.clone(),
+            LitKind::ByteStr(sym, style) => Self::ByteStr {
+                bytes: sym.as_byte_str().into(),
                 style: style.into(),
             },
-            LitKind::CStr(sl, style) => Self::CStr {
-                bytes: sl.clone(),
+            LitKind::CStr(sym, style) => Self::CStr {
+                bytes: sym.as_byte_str().into(),
                 style: style.into(),
             },
             LitKind::Byte(b) => Self::Byte { value: *b },
@@ -952,10 +955,6 @@ impl<'tcx> FromHir<'tcx, QPath<'tcx>> for TermQPath {
                 ty: Box::new(ty.hir_into(tcx)),
                 seg: ps.hir_into(tcx),
             },
-            QPath::LangItem(li, sp) => Self::LangItem {
-                item: (&li).into(),
-                span: sp.into(),
-            },
         }
     }
 }
@@ -970,7 +969,8 @@ impl<'tcx> FromHir<'tcx, &'tcx GenericArgs<'tcx>> for TermGenericArgs {
     fn from_hir(value: &'tcx GenericArgs<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         Self {
             args: value.args.iter().map(|a| a.hir_into(tcx)).collect(),
-            // bindings: value.bindings.iter().map(|b| b.hir_into(hir)).collect(),
+            // bindings: value.bindings.iter().map(|b|
+            // b.hir_into(hir)).collect(),
             parenthesized: value.parenthesized.into(),
             span_ext: value.span_ext.into(),
         }
@@ -983,7 +983,7 @@ impl<'tcx> FromHir<'tcx, &'tcx GenericArg<'tcx>> for TermGenericArg {
             GenericArg::Lifetime(l) => Self::Lifetime((*l).into()),
             GenericArg::Type(ty) => Self::Type((*ty).hir_into(tcx)),
             GenericArg::Const(c) => Self::Const((*c).hir_into(tcx)),
-            GenericArg::Infer(i) => Self::Infer(i.into()),
+            GenericArg::Infer(i) => Self::Infer((*i).into()),
         }
     }
 }
@@ -1005,7 +1005,7 @@ impl From<LifetimeKind> for TermLifetimeKind {
         match value {
             LifetimeKind::Param(p) => Self::Param(p.into()),
             LifetimeKind::ImplicitObjectLifetimeDefault => Self::ImplicitObjectLifetimeDefault,
-            LifetimeKind::Error => unreachable!(),
+            LifetimeKind::Error(_) => unreachable!(),
             LifetimeKind::Infer => Self::Infer,
             LifetimeKind::Static => Self::Static,
         }
@@ -1029,9 +1029,9 @@ impl From<LifetimeSource> for TermLifetimeSource {
 impl From<LifetimeSyntax> for TermLifetimeSyntax {
     fn from(value: LifetimeSyntax) -> Self {
         match value {
-            LifetimeSyntax::Hidden => Self::Hidden,
-            LifetimeSyntax::Anonymous => Self::Anonymous,
-            LifetimeSyntax::Named => Self::Named,
+            LifetimeSyntax::Implicit => Self::Implicit,
+            LifetimeSyntax::ExplicitAnonymous => Self::ExplicitAnonymous,
+            LifetimeSyntax::ExplicitBound => Self::ExplicitBound,
         }
     }
 }
@@ -1058,9 +1058,37 @@ impl<'tcx, A> FromHir<'tcx, &'tcx ConstArg<'tcx, A>> for TermConstArg {
 impl<'tcx, A> FromHir<'tcx, &'tcx ConstArgKind<'tcx, A>> for TermConstArgKind {
     fn from_hir(value: &'tcx ConstArgKind<'tcx, A>, tcx: TyCtxt<'tcx>) -> Self {
         match value {
+            ConstArgKind::Tup(args) => Self::Tup(args.iter().map(|a| a.hir_into(tcx)).collect()),
             ConstArgKind::Path(q) => Self::Path(q.hir_into(tcx)),
             ConstArgKind::Anon(a) => Self::Anon((*a).hir_into(tcx)),
+            ConstArgKind::Struct(q, fields) => Self::Struct {
+                path: q.hir_into(tcx),
+                fields: fields.iter().map(|f| f.hir_into(tcx)).collect(),
+            },
+            ConstArgKind::TupleCall(q, args) => Self::TupleCall {
+                path: q.hir_into(tcx),
+                args: args.iter().map(|a| a.hir_into(tcx)).collect(),
+            },
+            ConstArgKind::Array(arr) => {
+                Self::Array(arr.elems.iter().map(|e| e.hir_into(tcx)).collect())
+            }
+            ConstArgKind::Error(_) => unreachable!(),
             ConstArgKind::Infer(..) => Self::Infer,
+            ConstArgKind::Literal { lit, negated } => Self::Literal {
+                lit: lit.into(),
+                negated: *negated,
+            },
+        }
+    }
+}
+
+impl<'tcx> FromHir<'tcx, &'tcx ConstArgExprField<'tcx>> for TermConstArgField {
+    fn from_hir(value: &'tcx ConstArgExprField<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
+        Self {
+            hir_id: value.hir_id.into(),
+            span: value.span.into(),
+            field: value.field.into(),
+            arg: value.expr.hir_into(tcx),
         }
     }
 }
@@ -1150,14 +1178,9 @@ impl<'tcx> FromHir<'tcx, GenericParamKind<'tcx>> for TermGenericParamKind {
                 default: default.map(|ty| ty.hir_into(tcx)),
                 synthetic,
             },
-            GenericParamKind::Const {
-                ty,
-                default,
-                synthetic,
-            } => Self::Const {
+            GenericParamKind::Const { ty, default, .. } => Self::Const {
                 ty: ty.hir_into(tcx),
                 default: default.map(|ac| ac.hir_into(tcx)),
-                synthetic,
             },
         }
     }
@@ -1232,17 +1255,16 @@ where
             },
             Res::SelfTyAlias {
                 alias_to,
-                forbid_generic,
                 is_trait_impl,
             } => Self::SelfTyAlias {
                 alias_to: (&alias_to).into(),
-                forbid_generic,
                 is_trait_impl,
             },
             Res::SelfCtor(c) => Self::SelfCtor { id: (&c).into() },
             Res::Local(l) => Self::Local { id: l.into() },
             Res::ToolMod => Self::ToolMod,
             Res::NonMacroAttr(n) => Self::NonMacroAttr { kind: n.into() },
+            Res::OpenMod(_) => todo!("OpenMod"),
             Res::Err => Self::Err,
         }
     }
@@ -1260,7 +1282,7 @@ impl From<DefKind> for TermDefKind {
             DefKind::TyAlias { .. } => Self::TyAlias,
             DefKind::ForeignTy => Self::ForeignTy,
             DefKind::TraitAlias => Self::TraitAlias,
-            DefKind::AssocTy => Self::AssocConst,
+            DefKind::AssocTy => Self::AssocTy,
             DefKind::TyParam => Self::TyParam,
             DefKind::Fn => Self::Fn,
             DefKind::Const => Self::Const,
@@ -1273,13 +1295,20 @@ impl From<DefKind> for TermDefKind {
                 kind: kind.into(),
             },
             DefKind::AssocFn => Self::AssocFn,
-            DefKind::AssocConst => Self::AnonConst,
-            DefKind::Macro(k) => Self::Macro { kind: k.into() },
+            DefKind::AssocConst => Self::AssocConst,
+            DefKind::Macro(k) => Self::Macro {
+                kind: if k.contains(MacroKinds::ATTR) {
+                    TermMacroKind::Attr
+                } else if k.contains(MacroKinds::BANG) {
+                    TermMacroKind::Bang
+                } else {
+                    TermMacroKind::Derive
+                },
+            },
             DefKind::ExternCrate => Self::ExternCrate,
             DefKind::Use => Self::Use,
             DefKind::ForeignMod => Self::ForeignMod,
             DefKind::AnonConst => Self::AnonConst,
-            DefKind::InlineConst => Self::InlineConst,
             DefKind::OpaqueTy => Self::OpaqueTy,
             DefKind::Field => Self::Field,
             DefKind::LifetimeParam => Self::LifetimeParam,
@@ -1287,6 +1316,7 @@ impl From<DefKind> for TermDefKind {
             DefKind::Impl { of_trait } => Self::Impl { of_trait },
             DefKind::Closure => Self::Closure,
             DefKind::SyntheticCoroutineBody => Self::SyntheticCoroutineBody,
+            DefKind::TestBinderConstraints => panic!(),
         }
     }
 }

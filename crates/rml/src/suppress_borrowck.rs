@@ -46,10 +46,10 @@ fn should_suppress_borrowck<'tcx>(tcx: TyCtxt<'tcx>, did: DefId) -> bool {
 pub(crate) fn make_loop<'tcx>(_: TyCtxt<'tcx>) -> IndexVec<BasicBlock, BasicBlockData<'tcx>> {
     let mut body = IndexVec::new();
     body.push(BasicBlockData::new(
-        Some(Terminator {
+        Terminator {
             source_info: SourceInfo::outermost(rustc_span::DUMMY_SP),
             kind: TerminatorKind::Return,
-        }),
+        },
         false,
     ));
     body
@@ -87,7 +87,7 @@ impl<'tcx> MutVisitor<'tcx> for NoTranslateNoMoves<'tcx> {
 
     fn visit_rvalue(&mut self, rvalue: &mut Rvalue<'tcx>, l: Location) {
         match rvalue {
-            Rvalue::Aggregate(box AggregateKind::Closure(def_id, _), substs) => {
+            Rvalue::Aggregate(AggregateKind::Closure(def_id, _), substs) => {
                 if should_suppress_borrowck(self.tcx, *def_id) {
                     for p in substs.iter() {
                         if p.is_move() {
@@ -115,7 +115,7 @@ fn cleanup_statements<'tcx>(body: &mut Body<'tcx>, unused: &IndexSet<Local>) -> 
                 !unused.contains(local)
             }
             StatementKind::PlaceMention(place) => !unused.contains(&place.local),
-            StatementKind::Assign(box (place, rvalue)) => {
+            StatementKind::Assign((place, rvalue)) => {
                 let dropped = unused.contains(&place.local);
                 if dropped {
                     assigns
@@ -125,7 +125,7 @@ fn cleanup_statements<'tcx>(body: &mut Body<'tcx>, unused: &IndexSet<Local>) -> 
                 }
                 !dropped
             }
-            StatementKind::FakeRead(box (_, place)) => !unused.contains(&place.local),
+            StatementKind::FakeRead((_, place)) => !unused.contains(&place.local),
             _ => true,
         })
     }

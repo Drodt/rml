@@ -157,6 +157,7 @@ pub enum StructTailExpr {
     None,
     Base { base: Box<Expr> },
     DefaultFields { span: Span },
+    NoneWithError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -256,12 +257,16 @@ pub struct Closure {
     pub capture_clause: CaptureBy,
     pub bound_generic_params: Vec<GenericParam>,
     pub fn_decl: FnDecl,
-    #[serde(skip)]
-    pub body_id: rustc_hir::BodyId,
     pub body: Body,
     pub fn_decl_span: Span,
     pub fn_arg_span: Option<Span>,
     // pub kind: ClosureKind,
+    pub explicit_captures: Vec<ExplicitCapture>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExplicitCapture {
+    pub var_hir_id: HirId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

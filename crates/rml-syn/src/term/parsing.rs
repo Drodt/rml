@@ -131,7 +131,8 @@ fn stmt_local(input: ParseStream) -> Result<TLocal> {
     Ok(TLocal {
         let_token: input.parse()?,
         pat: {
-            // let mut pat: Pat = pat::parsing::multi_pat_with_leading_vert(input)?;
+            // let mut pat: Pat =
+            // pat::parsing::multi_pat_with_leading_vert(input)?;
             let mut pat = Pat::parse_single(input)?;
             if input.peek(Token![:]) {
                 let colon_token: Token![:] = input.parse()?;

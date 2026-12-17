@@ -4,6 +4,7 @@ use rustc_middle::ty::TyCtxt;
 
 use crate::{
     Options,
+    check::check_types,
     hir::{Crate, conversion::convert},
 };
 
@@ -19,6 +20,7 @@ pub struct RmlCtxt<'tcx> {
 
 impl<'tcx> RmlCtxt<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>, opts: Options) -> Self {
+        check_types(tcx);
         Self {
             tcx,
             _opts: opts,

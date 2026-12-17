@@ -6,7 +6,7 @@ use rustc_hir as hir;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{
     BytePos as HirBytePos, Span as HirSpan, Symbol as HirSymbol,
-    def_id::{DefIndex as HirDefIndex, LocalDefId as HirLocalDefId},
+    def_id::{DefId as HirDefId, DefIndex as HirDefIndex, LocalDefId as HirLocalDefId},
     symbol::Ident as HirIdent,
 };
 use type_extract::extract_extra_info;
@@ -16,24 +16,53 @@ use crate::{
     FromHir, HirInto,
     ghost::{convert_ghost_block, get_ghost_expr},
     snapshot::{convert_snapshot, get_snapshot_expr},
-    spec::{SpecMap, collect_hir_specs},
-    util::{get_attr, is_spec},
+    spec::{SpecCase, SpecMap, collect_hir_specs},
+    util::{has_tool_attr, is_spec},
 };
 
 thread_local! {static SPEC_MAP: RefCell<Option<SpecMap>> = RefCell::new(None);}
+
+/// Report that we do not support the language construct `what`.
+fn unsupported(tcx: TyCtxt<'_>, span: HirSpan, what: &str) {
+    tcx.dcx()
+        .span_err(span, format!("{what} are not supported by RML"));
+}
+
+/// Whether the item `did` only exists for specifications and, thus, is not part
+/// of the program.
+fn is_spec_item(tcx: TyCtxt<'_>, did: HirDefId) -> bool {
+    is_spec(tcx, did) || has_tool_attr(tcx, did, ["rml", "spec_part_div_ref"])
+}
+
+/// Take the specification cases of the function `id` out of the [SpecMap].
+fn take_spec_cases(id: hir::OwnerId) -> Vec<SpecCase> {
+    SPEC_MAP.with_borrow_mut(|r| {
+        r.as_mut()
+            .unwrap()
+            .fn_specs
+            .remove(&(&id.to_def_id()).into())
+            .map(|spec| spec.cases)
+            .unwrap_or_default()
+    })
+}
 
 pub fn convert(tcx: TyCtxt<'_>) -> Crate {
     SPEC_MAP.with(|smap| {
         *smap.borrow_mut() = Some(SpecMap::new(tcx, &collect_hir_specs(tcx)));
         let m = tcx.hir_root_module();
         let top_mod = m.hir_into(tcx);
-        let (types, adts) = extract_extra_info(&top_mod, tcx);
+        // Do not continue with constructs we could not convert.
+        tcx.dcx().abort_if_errors();
+        let (types, adts, field_types, res) = extract_extra_info(&top_mod, tcx);
         let types = types.into_iter().map(Into::into).collect();
         let adts = adts.into_iter().map(Into::into).collect();
+        let resolutions = res.into_iter().map(Into::into).collect();
         Crate {
             top_mod,
             types,
             adts,
+            field_types,
+            resolutions,
         }
     })
 }
@@ -53,30 +82,12 @@ impl<'hir> FromHir<'hir, &'hir hir::Mod<'hir>> for Mod {
             items: value
                 .item_ids
                 .iter()
-                .filter(|id| {
-                    let did = id.owner_id.to_def_id();
-                    let is_spec_fn = is_spec(tcx, did);
-                    let is_spec_const =
-                        get_attr(tcx.get_attrs_unchecked(did), &["rml", "spec_part_div_ref"])
-                            .is_some();
-                    !(is_spec_fn || is_spec_const)
-                })
+                .filter(|id| !is_spec_item(tcx, id.owner_id.to_def_id()))
                 .map(|id| {
                     let mut item: Item = tcx.hir_item(*id).hir_into(tcx);
-                    SPEC_MAP.with_borrow_mut(|r| {
-                        let smap = r.as_mut().unwrap();
-                        match &mut item.kind {
-                            ItemKind::Fn { spec_cases, .. } => {
-                                if let Some(spec) = smap.fn_specs.remove(&DefId {
-                                    index: id.owner_id.def_id.local_def_index.into(),
-                                    krate: CrateNum(0),
-                                }) {
-                                    *spec_cases = spec.cases;
-                                }
-                            }
-                            _ => {}
-                        }
-                    });
+                    if let ItemKind::Fn { spec_cases, .. } = &mut item.kind {
+                        *spec_cases = take_spec_cases(id.owner_id);
+                    }
                     item
                 })
                 .collect(),
@@ -132,6 +143,13 @@ impl<'hir> FromHir<'hir, &'hir hir::Item<'hir>> for Item {
 
             *ty_generics = Some(g.into());
         }
+        if let hir::ItemKind::Trait {
+            impl_restriction, ..
+        } = &value.kind
+            && matches!(impl_restriction.kind, hir::RestrictionKind::Restricted(_))
+        {
+            unsupported(tcx, impl_restriction.span, "`impl` restrictions");
+        }
         Item {
             owner_id: value.owner_id.into(),
             kind,
@@ -170,47 +188,12 @@ impl From<hir::OwnerId> for OwnerId {
     }
 }
 
-impl<'hir> FromHir<'hir, Vec<hir::def::Res>> for Vec<Res> {
-    fn from_hir(value: Vec<hir::def::Res>, tcx: TyCtxt<'hir>) -> Self {
-        let mut res = Vec::with_capacity(value.len());
-        for i in value {
-            res.push(i.hir_into(tcx));
-        }
-        res
-    }
-}
-
-impl<'hir> FromHir<'hir, hir::def::Res> for Res {
-    fn from_hir(value: hir::def::Res, _: TyCtxt<'hir>) -> Self {
-        match value {
-            rustc_hir::def::Res::Def(def_kind, def_id) => Self::Def {
-                def: Def {
-                    kind: (&def_kind).into(),
-                    id: (&def_id).into(),
-                },
-            },
-            rustc_hir::def::Res::PrimTy(prim_ty) => Self::PrimTy {
-                ty: (&prim_ty).into(),
-            },
-            rustc_hir::def::Res::SelfTyParam { trait_ } => Self::SelfTyParam {
-                trait_: (&trait_).into(),
-            },
-            rustc_hir::def::Res::SelfTyAlias {
-                alias_to,
-                forbid_generic,
-                is_trait_impl,
-            } => Self::SelfTyAlias {
-                alias_to: (&alias_to).into(),
-                forbid_generic,
-                is_trait_impl,
-            },
-            rustc_hir::def::Res::SelfCtor(def_id) => Self::SelfCtor((&def_id).into()),
-            rustc_hir::def::Res::Local(id) => Self::Local { id: id.into() },
-            rustc_hir::def::Res::ToolMod => Self::ToolMod,
-            rustc_hir::def::Res::NonMacroAttr(non_macro_attr_kind) => {
-                Self::NonMacroAttr((&non_macro_attr_kind).into())
-            }
-            rustc_hir::def::Res::Err => Self::Err,
+impl From<hir::def::PerNS<Option<hir::def::Res>>> for PerNS {
+    fn from(value: hir::def::PerNS<Option<hir::def::Res>>) -> Self {
+        PerNS {
+            value_ns: value.value_ns.map(Into::into),
+            type_ns: value.type_ns.map(Into::into),
+            macro_ns: value.macro_ns.map(Into::into),
         }
     }
 }
@@ -222,39 +205,33 @@ impl<'hir> FromHir<'hir, &'hir hir::ItemKind<'hir>> for ItemKind {
                 symbol: symbol.map(|s| s.into()),
                 ident: (*ident).into(),
             },
-            hir::ItemKind::Use(path, use_kind) => ItemKind::Use {
-                path: Path {
-                    span: path.span.into(),
-                    res: path.res.clone().into_vec().hir_into(tcx),
-                    segments: path.segments.iter().map(|s| s.hir_into(tcx)).collect(),
-                },
-                use_kind: use_kind.into(),
+            hir::ItemKind::Use(tree) => ItemKind::Use {
+                tree: tree.hir_into(tcx),
             },
-            hir::ItemKind::Static(ident, hir_ty, m, body) => Self::Static {
+            hir::ItemKind::Static(m, ident, hir_ty, body) => Self::Static {
                 ident: (*ident).into(),
                 ty: (*hir_ty).hir_into(tcx),
-                r#const: matches!(m, hir::Mutability::Mut),
+                r#mut: m.is_mut(),
                 body: tcx.hir_body(*body).hir_into(tcx),
             },
-            hir::ItemKind::Const(ident, hir_ty, generics, body) => Self::Const {
+            hir::ItemKind::Const(ident, generics, hir_ty, rhs) => Self::Const {
                 ident: (*ident).into(),
                 ty: (*hir_ty).hir_into(tcx),
                 generics: (*generics).hir_into(tcx),
-                body: tcx.hir_body(*body).hir_into(tcx),
-                body_id: *body,
+                rhs: rhs.hir_into(tcx),
             },
             hir::ItemKind::Fn {
                 ident,
                 sig,
                 generics,
                 body,
-                ..
+                has_body,
             } => Self::Fn {
                 ident: (*ident).into(),
                 sig: sig.hir_into(tcx),
                 generics: (*generics).hir_into(tcx),
-                body_id: body.clone(),
                 body: tcx.hir_body(*body).hir_into(tcx),
+                has_body: *has_body,
                 spec_cases: vec![],
                 ty_generics: None,
             },
@@ -262,55 +239,92 @@ impl<'hir> FromHir<'hir, &'hir hir::ItemKind<'hir>> for ItemKind {
                 ident: (*ident).into(),
                 r#mod: (*m).hir_into(tcx),
             },
-            hir::ItemKind::TyAlias(ident, hir_ty, generics) => Self::TyAlias {
+            hir::ItemKind::TyAlias(ident, generics, hir_ty) => Self::TyAlias {
                 ident: (*ident).into(),
                 ty: (*hir_ty).hir_into(tcx),
                 generics: (*generics).hir_into(tcx),
             },
-            hir::ItemKind::Enum(ident, enum_def, generics) => Self::Enum {
+            hir::ItemKind::Enum(ident, generics, enum_def) => Self::Enum {
                 ident: (*ident).into(),
                 def: enum_def.hir_into(tcx),
                 generics: (*generics).hir_into(tcx),
             },
-            hir::ItemKind::Struct(ident, data, generics) => Self::Struct {
+            hir::ItemKind::Struct(ident, generics, data) => Self::Struct {
                 ident: (*ident).into(),
                 data: data.hir_into(tcx),
                 generics: (*generics).hir_into(tcx),
             },
-            hir::ItemKind::Union(ident, data, generics) => Self::Union {
+            hir::ItemKind::Union(ident, generics, data) => Self::Union {
                 ident: (*ident).into(),
                 data: data.hir_into(tcx),
                 generics: (*generics).hir_into(tcx),
             },
-            hir::ItemKind::Trait(auto, safe, ident, generics, bounds, refs) => Self::Trait {
+            hir::ItemKind::Trait {
+                impl_restriction: _,
+                constness,
+                is_auto,
+                safety,
+                ident,
+                generics,
+                bounds,
+                items,
+            } => Self::Trait {
+                constness: is_const(*constness),
+                is_auto: matches!(is_auto, hir::IsAuto::Yes),
+                safety: safety.is_safe(),
                 ident: (*ident).into(),
-                is_auto: matches!(auto, hir::IsAuto::Yes),
-                is_safe: matches!(safe, hir::Safety::Safe),
                 generics: (*generics).hir_into(tcx),
                 bounds: (*bounds).hir_into(tcx),
-                refs: refs.iter().map(Into::into).collect(),
+                items: items
+                    .iter()
+                    .filter(|id| !is_spec_item(tcx, id.owner_id.to_def_id()))
+                    .map(|id| tcx.hir_trait_item(*id).hir_into(tcx))
+                    .collect(),
             },
-            hir::ItemKind::TraitAlias(ident, generics, bounds) => Self::TraitAlias {
+            hir::ItemKind::TraitAlias(constness, ident, generics, bounds) => Self::TraitAlias {
+                constness: is_const(*constness),
                 ident: (*ident).into(),
                 generics: (*generics).hir_into(tcx),
                 bounds: (*bounds).hir_into(tcx),
             },
             hir::ItemKind::Impl(i) => Self::Impl {
-                r#impl: (*i).hir_into(tcx),
+                r#impl: i.hir_into(tcx),
             },
-            hir::ItemKind::Macro(ident, _, kind) => Self::Macro {
+            hir::ItemKind::Macro(ident, _, kinds) => Self::Macro {
                 ident: (*ident).into(),
                 def: MacroDef {},
-                kind: match kind {
-                    rustc_span::MacroKind::Bang => MacroKind::Bang,
-                    rustc_span::MacroKind::Attr => MacroKind::Attr,
-                    rustc_span::MacroKind::Derive => MacroKind::Derive,
-                },
+                kinds: (*kinds).into(),
             },
-            hir::ItemKind::ForeignMod { .. } => Self::ForeignMod,
+            hir::ItemKind::ForeignMod { abi, items } => Self::ForeignMod {
+                abi: abi.name().to_string(),
+                items: items
+                    .iter()
+                    .map(|id| tcx.hir_foreign_item(*id).hir_into(tcx))
+                    .collect(),
+            },
             hir::ItemKind::GlobalAsm { .. } => Self::GlobalAsm,
+            hir::ItemKind::TestBinderConstraints { body, .. } => tcx
+                .dcx()
+                .span_fatal(body.span, "test binders are not supported by RML"),
         }
     }
+}
+
+impl<'hir> FromHir<'hir, &'hir hir::ConstItemRhs<'hir>> for ConstItemRhs {
+    fn from_hir(value: &'hir hir::ConstItemRhs<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        match value {
+            hir::ConstItemRhs::Body(body) => Self::Body {
+                body: tcx.hir_body(*body).hir_into(tcx),
+            },
+            hir::ConstItemRhs::Direct(arg) => Self::Direct {
+                arg: (*arg).hir_into(tcx),
+            },
+        }
+    }
+}
+
+fn is_const(constness: hir::Constness) -> bool {
+    matches!(constness, hir::Constness::Const { .. })
 }
 
 impl<'hir> FromHir<'hir, &'hir hir::FnSig<'hir>> for FnSig {
@@ -328,8 +342,9 @@ impl From<hir::FnHeader> for FnHeader {
         FnHeader {
             safety: matches!(value.safety, hir::HeaderSafety::Normal(hir::Safety::Safe)),
             // TODO: handled other case
-            constness: matches!(value.constness, hir::Constness::Const),
+            constness: is_const(value.constness),
             asyncness: matches!(value.asyncness, hir::IsAsync::Async(_)),
+            abi: value.abi.name().to_string(),
         }
     }
 }
@@ -377,6 +392,9 @@ impl<'hir> FromHir<'hir, &'hir hir::VariantData<'hir>> for VariantData {
 
 impl<'hir> FromHir<'hir, &'hir hir::FieldDef<'hir>> for FieldDef {
     fn from_hir(value: &'hir hir::FieldDef<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        if let hir::RestrictionKind::Restricted(_) = value.mut_restriction.kind {
+            unsupported(tcx, value.mut_restriction.span, "`mut` restrictions");
+        }
         FieldDef {
             span: value.span.into(),
             vis_span: value.vis_span.into(),
@@ -384,25 +402,100 @@ impl<'hir> FromHir<'hir, &'hir hir::FieldDef<'hir>> for FieldDef {
             hir_id: value.hir_id.into(),
             def_id: value.def_id.into(),
             ty: value.ty.hir_into(tcx),
+            safety: value.safety.is_safe(),
+            default: value.default.map(|c| c.hir_into(tcx)),
         }
     }
 }
 
-impl From<&hir::TraitItemRef> for TraitItemRef {
-    fn from(value: &hir::TraitItemRef) -> Self {
-        TraitItemRef {
-            id: value.id.into(),
+impl<'hir> FromHir<'hir, &'hir hir::TraitItem<'hir>> for TraitItem {
+    fn from_hir(value: &'hir hir::TraitItem<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        let mut kind = (&value.kind).hir_into(tcx);
+        if let TraitItemKind::Fn {
+            spec_cases,
+            ty_generics,
+            ..
+        } = &mut kind
+        {
+            *spec_cases = take_spec_cases(value.owner_id);
+            *ty_generics = Some(tcx.generics_of(value.owner_id).into());
+        }
+        TraitItem {
             ident: value.ident.into(),
-            kind: value.kind.into(),
+            owner_id: value.owner_id.into(),
+            generics: value.generics.hir_into(tcx),
+            kind,
             span: value.span.into(),
+            defaultness: value.defaultness.into(),
         }
     }
 }
 
-impl From<hir::TraitItemId> for TraitItemId {
-    fn from(value: hir::TraitItemId) -> Self {
-        TraitItemId {
+impl<'hir> FromHir<'hir, &'hir hir::TraitItemKind<'hir>> for TraitItemKind {
+    fn from_hir(value: &'hir hir::TraitItemKind<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        match value {
+            hir::TraitItemKind::Const(ty, rhs) => Self::Const {
+                ty: (*ty).hir_into(tcx),
+                rhs: rhs.as_ref().map(|r| r.hir_into(tcx)),
+            },
+            hir::TraitItemKind::Fn(sig, trait_fn) => Self::Fn {
+                sig: sig.hir_into(tcx),
+                trait_fn: trait_fn.hir_into(tcx),
+                spec_cases: vec![],
+                ty_generics: None,
+            },
+            hir::TraitItemKind::Type(bounds, ty) => Self::Type {
+                bounds: (*bounds).hir_into(tcx),
+                ty: ty.map(|ty| ty.hir_into(tcx)),
+            },
+        }
+    }
+}
+
+impl<'hir> FromHir<'hir, &'hir hir::TraitFn<'hir>> for TraitFn {
+    fn from_hir(value: &'hir hir::TraitFn<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        match value {
+            hir::TraitFn::Required(params) => Self::Required {
+                params: (*params).hir_into(tcx),
+            },
+            hir::TraitFn::Provided(body) => Self::Provided {
+                body: tcx.hir_body(*body).hir_into(tcx),
+            },
+        }
+    }
+}
+
+impl<'hir> FromHir<'hir, &'hir hir::ForeignItem<'hir>> for ForeignItem {
+    fn from_hir(value: &'hir hir::ForeignItem<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        let mut kind = (&value.kind).hir_into(tcx);
+        if let ForeignItemKind::Fn { ty_generics, .. } = &mut kind {
+            *ty_generics = Some(tcx.generics_of(value.owner_id).into());
+        }
+        ForeignItem {
+            ident: value.ident.into(),
+            kind,
             owner_id: value.owner_id.into(),
+            span: value.span.into(),
+            vis_span: value.vis_span.into(),
+        }
+    }
+}
+
+impl<'hir> FromHir<'hir, &'hir hir::ForeignItemKind<'hir>> for ForeignItemKind {
+    fn from_hir(value: &'hir hir::ForeignItemKind<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        match value {
+            hir::ForeignItemKind::Fn(sig, params, generics) => Self::Fn {
+                sig: sig.hir_into(tcx),
+                params: (*params).hir_into(tcx),
+                generics: (*generics).hir_into(tcx),
+                ty_generics: None,
+            },
+            hir::ForeignItemKind::Static(ty, m, safety) => Self::Static {
+                ty: (*ty).hir_into(tcx),
+                r#mut: m.is_mut(),
+                safety: safety.is_safe(),
+            },
+            hir::ForeignItemKind::Type => Self::Type,
         }
     }
 }
@@ -410,15 +503,28 @@ impl From<hir::TraitItemId> for TraitItemId {
 impl<'hir> FromHir<'hir, &'hir hir::Impl<'hir>> for Impl {
     fn from_hir(value: &'hir hir::Impl<'hir>, tcx: TyCtxt<'hir>) -> Self {
         Impl {
-            constness: matches!(value.constness, hir::Constness::Const),
-            safety: matches!(value.safety, hir::Safety::Safe),
+            constness: is_const(value.constness),
+            generics: value.generics.hir_into(tcx),
+            of_trait: value.of_trait.map(|t| t.hir_into(tcx)),
+            self_ty: value.self_ty.hir_into(tcx),
+            items: value
+                .items
+                .iter()
+                .filter(|id| !is_spec_item(tcx, id.owner_id.to_def_id()))
+                .map(|id| tcx.hir_impl_item(*id).hir_into(tcx))
+                .collect(),
+        }
+    }
+}
+
+impl<'hir> FromHir<'hir, &'hir hir::TraitImplHeader<'hir>> for TraitImplHeader {
+    fn from_hir(value: &'hir hir::TraitImplHeader<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        TraitImplHeader {
+            safety: value.safety.is_safe(),
             polarity: value.polarity.into(),
             defaultness: value.defaultness.into(),
             defaultness_span: value.defaultness_span.map(Into::into),
-            generics: value.generics.hir_into(tcx),
-            of_trait: value.of_trait.as_ref().map(|t| (t).hir_into(tcx)),
-            self_ty: value.self_ty.hir_into(tcx),
-            items: value.items.hir_into(tcx),
+            trait_ref: (&value.trait_ref).hir_into(tcx),
         }
     }
 }
@@ -468,7 +574,6 @@ impl<'hir> FromHir<'hir, &'hir hir::WherePredicateKind<'hir>> for WherePredicate
         match value {
             hir::WherePredicateKind::BoundPredicate(b) => Self::Bound(b.hir_into(tcx)),
             hir::WherePredicateKind::RegionPredicate(r) => Self::Region(r.hir_into(tcx)),
-            hir::WherePredicateKind::EqPredicate(e) => Self::Eq(e.hir_into(tcx)),
         }
     }
 }
@@ -504,23 +609,62 @@ impl<'hir> FromHir<'hir, &'hir hir::WhereRegionPredicate<'hir>> for WhereRegionP
     }
 }
 
-impl<'hir> FromHir<'hir, &'hir hir::WhereEqPredicate<'hir>> for WhereEqPredicate {
-    fn from_hir(value: &'hir hir::WhereEqPredicate<'hir>, tcx: TyCtxt<'hir>) -> Self {
-        WhereEqPredicate {
-            lhs_ty: value.lhs_ty.hir_into(tcx),
-            rhs_ty: value.rhs_ty.hir_into(tcx),
+impl<'hir> FromHir<'hir, &'hir hir::ImplItem<'hir>> for ImplItem {
+    fn from_hir(value: &'hir hir::ImplItem<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        let mut kind = (&value.kind).hir_into(tcx);
+        if let ImplItemKind::Fn {
+            spec_cases,
+            ty_generics,
+            ..
+        } = &mut kind
+        {
+            *spec_cases = take_spec_cases(value.owner_id);
+            *ty_generics = Some(tcx.generics_of(value.owner_id).into());
+        }
+        ImplItem {
+            ident: value.ident.into(),
+            owner_id: value.owner_id.into(),
+            generics: value.generics.hir_into(tcx),
+            kind,
+            impl_kind: (&value.impl_kind).into(),
+            span: value.span.into(),
         }
     }
 }
 
-impl<'hir> FromHir<'hir, &'hir hir::ImplItemRef> for ImplItemRef {
-    fn from_hir(value: &'hir hir::ImplItemRef, _: TyCtxt<'hir>) -> Self {
-        ImplItemRef {
-            id: value.id.into(),
-            ident: value.ident.into(),
-            kind: value.kind.into(),
-            span: value.span.into(),
-            trait_item_def_id: value.trait_item_def_id.map(|d| (&d).into()),
+impl From<&hir::ImplItemImplKind> for ImplItemImplKind {
+    fn from(value: &hir::ImplItemImplKind) -> Self {
+        match value {
+            hir::ImplItemImplKind::Inherent { vis_span } => Self::Inherent {
+                vis_span: (*vis_span).into(),
+            },
+            hir::ImplItemImplKind::Trait {
+                defaultness,
+                trait_item_def_id,
+            } => Self::Trait {
+                defaultness: (*defaultness).into(),
+                trait_item_def_id: trait_item_def_id.as_ref().ok().map(Into::into),
+            },
+        }
+    }
+}
+
+impl<'hir> FromHir<'hir, &'hir hir::ImplItemKind<'hir>> for ImplItemKind {
+    fn from_hir(value: &'hir hir::ImplItemKind<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        match value {
+            hir::ImplItemKind::Const(ty, rhs) => Self::Const {
+                ty: (*ty).hir_into(tcx),
+                rhs: rhs.hir_into(tcx),
+            },
+            hir::ImplItemKind::Fn(sig, body_id) => Self::Fn {
+                sig: sig.hir_into(tcx),
+                body: tcx.hir_body(*body_id).hir_into(tcx),
+                spec_cases: vec![],
+                ty_generics: None,
+            },
+            hir::ImplItemKind::Type(ty) => Self::Type {
+                ty: (*ty).hir_into(tcx),
+            },
         }
     }
 }
@@ -533,38 +677,45 @@ impl From<hir::ImplItemId> for ImplItemId {
     }
 }
 
-impl From<hir::AssocItemKind> for AssocItemKind {
-    fn from(value: hir::AssocItemKind) -> Self {
-        match value {
-            hir::AssocItemKind::Const => Self::Const,
-            hir::AssocItemKind::Fn { has_self } => Self::Fn { has_self },
-            hir::AssocItemKind::Type => Self::Type,
-        }
-    }
-}
-
 impl<'hir, R, T> FromHir<'hir, &'hir hir::Path<'hir, R>> for Path<T>
 where
-    T: FromHir<'hir, &'hir R>,
-    R: std::fmt::Debug,
+    R: Copy + Into<T>,
 {
     fn from_hir(value: &'hir hir::Path<'hir, R>, tcx: TyCtxt<'hir>) -> Self {
         Path {
             span: value.span.into(),
-            res: (&value.res).hir_into(tcx),
-            segments: value.segments.iter().map(|s| s.hir_into(tcx)).collect(),
+            res: value.res.into(),
+            segments: value.segments.hir_into(tcx),
         }
     }
 }
 
-impl From<&hir::UseKind> for UseKind {
-    fn from(value: &hir::UseKind) -> Self {
+impl<'hir> FromHir<'hir, &'hir hir::UseTree<'hir>> for UseTree {
+    fn from_hir(value: &'hir hir::UseTree<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        UseTree {
+            prefix: value.prefix.hir_into(tcx),
+            kind: (&value.kind).hir_into(tcx),
+        }
+    }
+}
+
+impl<'hir> FromHir<'hir, &'hir hir::UseKind<'hir>> for UseKind {
+    fn from_hir(value: &'hir hir::UseKind<'hir>, tcx: TyCtxt<'hir>) -> Self {
         match value {
             hir::UseKind::Single(ident) => UseKind::Single {
                 ident: (*ident).into(),
             },
             hir::UseKind::Glob => UseKind::Glob,
-            hir::UseKind::ListStem => UseKind::ListStem,
+            hir::UseKind::Nested { items } => UseKind::Nested {
+                items: items
+                    .iter()
+                    .map(|(tree, hir_id, def_id)| NestedUseTree {
+                        tree: tree.hir_into(tcx),
+                        hir_id: hir_id.into(),
+                        def_id: (*def_id).into(),
+                    })
+                    .collect(),
+            },
         }
     }
 }
@@ -617,17 +768,16 @@ impl From<hir::def::Res> for Res {
             },
             hir::def::Res::SelfTyAlias {
                 alias_to,
-                forbid_generic,
                 is_trait_impl,
             } => Self::SelfTyAlias {
                 alias_to: alias_to.into(),
-                forbid_generic: *forbid_generic,
                 is_trait_impl: *is_trait_impl,
             },
-            hir::def::Res::SelfCtor(id) => Self::SelfCtor(id.into()),
+            hir::def::Res::SelfCtor(id) => Self::SelfCtor { def_id: id.into() },
             hir::def::Res::Local(id) => Self::Local { id: id.into() },
             hir::def::Res::ToolMod => Self::ToolMod,
-            hir::def::Res::NonMacroAttr(kind) => Self::NonMacroAttr(kind.into()),
+            hir::def::Res::OpenMod(name) => Self::OpenMod { name: name.into() },
+            hir::def::Res::NonMacroAttr(kind) => Self::NonMacroAttr { kind: kind.into() },
             hir::def::Res::Err => Self::Err,
         }
     }
@@ -656,7 +806,7 @@ impl<'hir> FromHir<'hir, &'hir hir::GenericArg<'hir>> for GenericArg {
             hir::GenericArg::Const(c) => Self::Const {
                 c: (*c).hir_into(tcx),
             },
-            hir::GenericArg::Infer(i) => Self::Infer { infer: i.into() },
+            hir::GenericArg::Infer(i) => Self::Infer { infer: (*i).into() },
         }
     }
 }
@@ -745,8 +895,32 @@ impl<'hir> FromHir<'hir, &'hir hir::PolyTraitRef<'hir>> for PolyTraitRef {
     fn from_hir(value: &'hir hir::PolyTraitRef<'hir>, tcx: TyCtxt<'hir>) -> Self {
         PolyTraitRef {
             bound_generic_params: value.bound_generic_params.hir_into(tcx),
+            modifiers: value.modifiers.into(),
             trait_ref: (&value.trait_ref).hir_into(tcx),
             span: value.span.into(),
+        }
+    }
+}
+
+impl From<hir::TraitBoundModifiers> for TraitBoundModifiers {
+    fn from(value: hir::TraitBoundModifiers) -> Self {
+        TraitBoundModifiers {
+            constness: match value.constness {
+                rustc_ast::BoundConstness::Never => BoundConstness::Never,
+                rustc_ast::BoundConstness::Always(span) => {
+                    BoundConstness::Always { span: span.into() }
+                }
+                rustc_ast::BoundConstness::Maybe(span) => {
+                    BoundConstness::Maybe { span: span.into() }
+                }
+            },
+            polarity: match value.polarity {
+                rustc_ast::BoundPolarity::Positive => BoundPolarity::Positive,
+                rustc_ast::BoundPolarity::Negative(span) => {
+                    BoundPolarity::Negative { span: span.into() }
+                }
+                rustc_ast::BoundPolarity::Maybe(span) => BoundPolarity::Maybe { span: span.into() },
+            },
         }
     }
 }
@@ -798,11 +972,11 @@ impl<'hir> FromHir<'hir, &'hir hir::GenericParamKind<'hir>> for GenericParamKind
             hir::GenericParamKind::Const {
                 ty,
                 default,
-                synthetic,
+                arg_pos,
             } => Self::Const {
                 ty: (*ty).hir_into(tcx),
                 default: default.map(|d| d.hir_into(tcx)),
-                synthetic: *synthetic,
+                arg_pos: *arg_pos,
             },
         }
     }
@@ -834,6 +1008,7 @@ impl<'hir, A> FromHir<'hir, &'hir hir::ConstArg<'hir, A>> for ConstArg {
         ConstArg {
             hir_id: value.hir_id.into(),
             kind: (&value.kind).hir_into(tcx),
+            span: value.span.into(),
         }
     }
 }
@@ -841,14 +1016,42 @@ impl<'hir, A> FromHir<'hir, &'hir hir::ConstArg<'hir, A>> for ConstArg {
 impl<'hir, A> FromHir<'hir, &'hir hir::ConstArgKind<'hir, A>> for ConstArgKind {
     fn from_hir(value: &'hir hir::ConstArgKind<'hir, A>, tcx: TyCtxt<'hir>) -> Self {
         match value {
+            hir::ConstArgKind::Tup(args) => Self::Tup {
+                args: (*args).hir_into(tcx),
+            },
             hir::ConstArgKind::Path(qpath) => Self::Path {
                 path: qpath.hir_into(tcx),
             },
             hir::ConstArgKind::Anon(anon_const) => Self::Anon {
                 ac: (*anon_const).hir_into(tcx),
             },
-            rustc_hir::ConstArgKind::Infer(span, _) => Self::Infer {
-                span: (*span).into(),
+            hir::ConstArgKind::Struct(path, fields) => Self::Struct {
+                path: path.hir_into(tcx),
+                fields: fields
+                    .iter()
+                    .map(|f| ConstArgExprField {
+                        hir_id: f.hir_id.into(),
+                        span: f.span.into(),
+                        field: f.field.into(),
+                        expr: f.expr.hir_into(tcx),
+                    })
+                    .collect(),
+            },
+            hir::ConstArgKind::TupleCall(path, args) => Self::TupleCall {
+                path: path.hir_into(tcx),
+                args: (*args).hir_into(tcx),
+            },
+            hir::ConstArgKind::Array(array) => Self::Array {
+                array: ConstArgArrayExpr {
+                    span: array.span.into(),
+                    elems: array.elems.hir_into(tcx),
+                },
+            },
+            hir::ConstArgKind::Error(_) => Self::Error,
+            hir::ConstArgKind::Infer(_) => Self::Infer,
+            hir::ConstArgKind::Literal { lit, negated } => Self::Literal {
+                lit: lit.into(),
+                negated: *negated,
             },
         }
     }
@@ -865,222 +1068,22 @@ impl<'hir> FromHir<'hir, &'hir hir::QPath<'hir>> for QPath {
                 ty: (*ty).hir_into(tcx),
                 seg: (*seg).hir_into(tcx),
             },
-            hir::QPath::LangItem(li, sp) => Self::LangItem {
-                item: li.into(),
-                span: (*sp).into(),
-            },
-        }
-    }
-}
-
-impl From<&hir::LangItem> for LangItem {
-    fn from(value: &hir::LangItem) -> Self {
-        match value {
-            hir::LangItem::Sized => Self::Sized,
-            hir::LangItem::Unsize => Self::Unsize,
-            hir::LangItem::StructuralPeq => Self::StructuralPeq,
-            hir::LangItem::Copy => Self::Copy,
-            hir::LangItem::Clone => Self::Clone,
-            hir::LangItem::CloneFn => Self::CloneFn,
-            hir::LangItem::Sync => Self::Sync,
-            hir::LangItem::DiscriminantKind => Self::DiscriminantKind,
-            hir::LangItem::Discriminant => Self::Discriminant,
-            hir::LangItem::PointeeTrait => Self::PointeeTrait,
-            hir::LangItem::Metadata => Self::Metadata,
-            hir::LangItem::DynMetadata => Self::DynMetadata,
-            hir::LangItem::Freeze => Self::Freeze,
-            hir::LangItem::FnPtrTrait => Self::FnPtrTrait,
-            hir::LangItem::FnPtrAddr => Self::FnPtrAddr,
-            hir::LangItem::Drop => Self::Drop,
-            hir::LangItem::Destruct => Self::Destruct,
-            hir::LangItem::AsyncDrop => Self::AsyncDrop,
-            hir::LangItem::AsyncDropInPlace => Self::AsyncDropInPlace,
-            hir::LangItem::CoerceUnsized => Self::CoerceUnsized,
-            hir::LangItem::DispatchFromDyn => Self::DispatchFromDyn,
-            hir::LangItem::TransmuteOpts => Self::TransmuteOpts,
-            hir::LangItem::TransmuteTrait => Self::TransmuteTrait,
-            hir::LangItem::Add => Self::Add,
-            hir::LangItem::Sub => Self::Sub,
-            hir::LangItem::Mul => Self::Mul,
-            hir::LangItem::Div => Self::Div,
-            hir::LangItem::Rem => Self::Rem,
-            hir::LangItem::Neg => Self::Neg,
-            hir::LangItem::Not => Self::Not,
-            hir::LangItem::BitXor => Self::BitXor,
-            hir::LangItem::BitAnd => Self::BitAnd,
-            hir::LangItem::BitOr => Self::BitOr,
-            hir::LangItem::Shl => Self::Shl,
-            hir::LangItem::Shr => Self::Shr,
-            hir::LangItem::AddAssign => Self::AddAssign,
-            hir::LangItem::SubAssign => Self::SubAssign,
-            hir::LangItem::MulAssign => Self::MulAssign,
-            hir::LangItem::DivAssign => Self::DivAssign,
-            hir::LangItem::RemAssign => Self::RemAssign,
-            hir::LangItem::BitXorAssign => Self::BitXorAssign,
-            hir::LangItem::BitAndAssign => Self::BitAndAssign,
-            hir::LangItem::BitOrAssign => Self::BitOrAssign,
-            hir::LangItem::ShlAssign => Self::ShlAssign,
-            hir::LangItem::ShrAssign => Self::ShrAssign,
-            hir::LangItem::Index => Self::Index,
-            hir::LangItem::IndexMut => Self::IndexMut,
-            hir::LangItem::UnsafeCell => Self::UnsafeCell,
-            hir::LangItem::VaList => Self::VaList,
-            hir::LangItem::Deref => Self::Deref,
-            hir::LangItem::DerefMut => Self::DerefMut,
-            hir::LangItem::DerefPure => Self::DerefPure,
-            hir::LangItem::DerefTarget => Self::DerefTarget,
-            hir::LangItem::Receiver => Self::Receiver,
-            hir::LangItem::Fn => Self::Fn,
-            hir::LangItem::FnMut => Self::FnMut,
-            hir::LangItem::FnOnce => Self::FnOnce,
-            hir::LangItem::AsyncFn => Self::AsyncFn,
-            hir::LangItem::AsyncFnMut => Self::AsyncFnMut,
-            hir::LangItem::AsyncFnOnce => Self::AsyncFnOnce,
-            hir::LangItem::AsyncFnOnceOutput => Self::AsyncFnOnceOutput,
-            hir::LangItem::CallOnceFuture => Self::CallOnceFuture,
-            hir::LangItem::CallRefFuture => Self::CallRefFuture,
-            hir::LangItem::AsyncFnKindHelper => Self::AsyncFnKindHelper,
-            hir::LangItem::AsyncFnKindUpvars => Self::AsyncFnKindUpvars,
-            hir::LangItem::FnOnceOutput => Self::FnOnceOutput,
-            hir::LangItem::Iterator => Self::Iterator,
-            hir::LangItem::FusedIterator => Self::FusedIterator,
-            hir::LangItem::Future => Self::Future,
-            hir::LangItem::FutureOutput => Self::FutureOutput,
-            hir::LangItem::AsyncIterator => Self::AsyncIterator,
-            hir::LangItem::CoroutineState => Self::CoroutineState,
-            hir::LangItem::Coroutine => Self::Coroutine,
-            hir::LangItem::CoroutineReturn => Self::CoroutineReturn,
-            hir::LangItem::CoroutineYield => Self::CoroutineYield,
-            hir::LangItem::CoroutineResume => Self::CoroutineResume,
-            hir::LangItem::Unpin => Self::Unpin,
-            hir::LangItem::Pin => Self::Pin,
-            hir::LangItem::OrderingEnum => Self::OrderingEnum,
-            hir::LangItem::PartialEq => Self::PartialEq,
-            hir::LangItem::PartialOrd => Self::PartialOrd,
-            hir::LangItem::CVoid => Self::CVoid,
-            hir::LangItem::Panic => Self::Panic,
-            hir::LangItem::PanicNounwind => Self::PanicNounwind,
-            hir::LangItem::PanicFmt => Self::PanicFmt,
-            hir::LangItem::ConstPanicFmt => Self::ConstPanicFmt,
-            hir::LangItem::PanicBoundsCheck => Self::PanicBoundsCheck,
-            hir::LangItem::PanicMisalignedPointerDereference => {
-                Self::PanicMisalignedPointerDereference
-            }
-            hir::LangItem::PanicInfo => Self::PanicInfo,
-            hir::LangItem::PanicLocation => Self::PanicLocation,
-            hir::LangItem::PanicImpl => Self::PanicImpl,
-            hir::LangItem::PanicCannotUnwind => Self::PanicCannotUnwind,
-            hir::LangItem::PanicInCleanup => Self::PanicInCleanup,
-            hir::LangItem::PanicAddOverflow => Self::PanicAddOverflow,
-            hir::LangItem::PanicSubOverflow => Self::PanicSubOverflow,
-            hir::LangItem::PanicMulOverflow => Self::PanicMulOverflow,
-            hir::LangItem::PanicDivOverflow => Self::PanicDivOverflow,
-            hir::LangItem::PanicRemOverflow => Self::PanicRemOverflow,
-            hir::LangItem::PanicNegOverflow => Self::PanicNegOverflow,
-            hir::LangItem::PanicShrOverflow => Self::PanicShrOverflow,
-            hir::LangItem::PanicShlOverflow => Self::PanicShlOverflow,
-            hir::LangItem::PanicDivZero => Self::PanicDivZero,
-            hir::LangItem::PanicRemZero => Self::PanicRemZero,
-            hir::LangItem::PanicCoroutineResumed => Self::PanicCoroutineResumed,
-            hir::LangItem::PanicAsyncFnResumed => Self::PanicAsyncFnResumed,
-            hir::LangItem::PanicAsyncGenFnResumed => Self::PanicAsyncGenFnResumed,
-            hir::LangItem::PanicGenFnNone => Self::PanicGenFnNone,
-            hir::LangItem::PanicCoroutineResumedPanic => Self::PanicCoroutineResumedPanic,
-            hir::LangItem::PanicAsyncFnResumedPanic => Self::PanicAsyncFnResumedPanic,
-            hir::LangItem::PanicAsyncGenFnResumedPanic => Self::PanicAsyncGenFnResumedPanic,
-            hir::LangItem::PanicGenFnNonePanic => Self::PanicGenFnNonePanic,
-            hir::LangItem::BeginPanic => Self::BeginPanic,
-            hir::LangItem::FormatArgument => Self::FormatArgument,
-            hir::LangItem::FormatArguments => Self::FormatArguments,
-            hir::LangItem::FormatCount => Self::FormatCount,
-            hir::LangItem::FormatPlaceholder => Self::FormatPlaceholder,
-            hir::LangItem::FormatUnsafeArg => Self::FormatUnsafeArg,
-            hir::LangItem::ExchangeMalloc => Self::ExchangeMalloc,
-            hir::LangItem::DropInPlace => Self::DropInPlace,
-            hir::LangItem::AllocLayout => Self::AllocLayout,
-            hir::LangItem::Start => Self::Start,
-            hir::LangItem::EhPersonality => Self::EhPersonality,
-            hir::LangItem::EhCatchTypeinfo => Self::EhCatchTypeinfo,
-            hir::LangItem::OwnedBox => Self::OwnedBox,
-            hir::LangItem::GlobalAlloc => Self::GlobalAlloc,
-            hir::LangItem::PtrUnique => Self::PtrUnique,
-            hir::LangItem::PhantomData => Self::PhantomData,
-            hir::LangItem::ManuallyDrop => Self::ManuallyDrop,
-            hir::LangItem::MaybeUninit => Self::MaybeUninit,
-            hir::LangItem::Termination => Self::Termination,
-            hir::LangItem::Try => Self::Try,
-            hir::LangItem::Tuple => Self::Tuple,
-            hir::LangItem::SliceLen => Self::SliceLen,
-            hir::LangItem::TryTraitFromResidual => Self::TryTraitFromResidual,
-            hir::LangItem::TryTraitFromOutput => Self::TryTraitFromOutput,
-            hir::LangItem::TryTraitBranch => Self::TryTraitBranch,
-            hir::LangItem::TryTraitFromYeet => Self::TryTraitFromYeet,
-            hir::LangItem::PointerLike => Self::PointerLike,
-            hir::LangItem::ConstParamTy => Self::ConstParamTy,
-            hir::LangItem::UnsizedConstParamTy => Self::UnsizedConstParamTy,
-            hir::LangItem::Poll => Self::Poll,
-            hir::LangItem::PollReady => Self::PollReady,
-            hir::LangItem::PollPending => Self::PollPending,
-            hir::LangItem::AsyncGenReady => Self::AsyncGenReady,
-            hir::LangItem::AsyncGenPending => Self::AsyncGenPending,
-            hir::LangItem::AsyncGenFinished => Self::AsyncGenFinished,
-            hir::LangItem::ResumeTy => Self::ResumeTy,
-            hir::LangItem::GetContext => Self::GetContext,
-            hir::LangItem::Context => Self::Context,
-            hir::LangItem::FuturePoll => Self::FuturePoll,
-            hir::LangItem::AsyncIteratorPollNext => Self::AsyncIteratorPollNext,
-            hir::LangItem::IntoAsyncIterIntoIter => Self::IntoAsyncIterIntoIter,
-            hir::LangItem::Option => Self::Option,
-            hir::LangItem::OptionSome => Self::OptionSome,
-            hir::LangItem::OptionNone => Self::OptionNone,
-            hir::LangItem::ResultOk => Self::ResultOk,
-            hir::LangItem::ResultErr => Self::ResultErr,
-            hir::LangItem::ControlFlowContinue => Self::ControlFlowContinue,
-            hir::LangItem::ControlFlowBreak => Self::ControlFlowBreak,
-            hir::LangItem::IntoFutureIntoFuture => Self::IntoFutureIntoFuture,
-            hir::LangItem::IntoIterIntoIter => Self::IntoIterIntoIter,
-            hir::LangItem::IteratorNext => Self::IteratorNext,
-            hir::LangItem::PinNewUnchecked => Self::PinNewUnchecked,
-            hir::LangItem::RangeFrom => Self::RangeFrom,
-            hir::LangItem::RangeFull => Self::RangeFull,
-            hir::LangItem::RangeInclusiveStruct => Self::RangeInclusiveStruct,
-            hir::LangItem::RangeInclusiveNew => Self::RangeInclusiveNew,
-            hir::LangItem::Range => Self::Range,
-            hir::LangItem::RangeToInclusive => Self::RangeToInclusive,
-            hir::LangItem::RangeTo => Self::RangeTo,
-            hir::LangItem::String => Self::String,
-            hir::LangItem::CStr => Self::CStr,
-            hir::LangItem::UseCloned => Self::UseCloned,
-            hir::LangItem::UnsafeUnpin => Self::UnsafeUnpin,
-            hir::LangItem::UnsafePinned => Self::UnsafePinned,
-            hir::LangItem::ReceiverTarget => Self::ReceiverTarget,
-            hir::LangItem::LegacyReceiver => Self::LegacyReceiver,
-            hir::LangItem::PanicNullPointerDereference => Self::PanicNullPointerDereference,
-            hir::LangItem::PanicCoroutineResumedDrop => Self::PanicCoroutineResumedDrop,
-            hir::LangItem::PanicAsyncFnResumedDrop => Self::PanicAsyncFnResumedDrop,
-            hir::LangItem::PanicAsyncGenFnResumedDrop => Self::PanicAsyncGenFnResumedDrop,
-            hir::LangItem::PanicGenFnNoneDrop => Self::PanicGenFnNoneDrop,
-            hir::LangItem::BikeshedGuaranteedNoDrop => Self::BikeshedGuaranteedNoDrop,
-            hir::LangItem::CoercePointeeValidated => Self::CoercePointeeValidated,
-            hir::LangItem::RangeMax => Self::RangeMax,
-            hir::LangItem::RangeMin => Self::RangeMin,
-            hir::LangItem::RangeSub => Self::RangeSub,
-            hir::LangItem::RangeFromCopy => Self::RangeFromCopy,
-            hir::LangItem::RangeCopy => Self::RangeCopy,
-            hir::LangItem::RangeInclusiveCopy => Self::RangeInclusiveCopy,
-            hir::LangItem::ContractBuildCheckEnsures => Self::ContractBuildCheckEnsures,
-            hir::LangItem::ContractCheckRequires => Self::ContractCheckRequires,
-            hir::LangItem::DefaultTrait4 => Self::DefaultTrait4,
-            hir::LangItem::DefaultTrait3 => Self::DefaultTrait3,
-            hir::LangItem::DefaultTrait2 => Self::DefaultTrait2,
-            hir::LangItem::DefaultTrait1 => Self::DefaultTrait1,
-            hir::LangItem::ContractCheckEnsures => Self::ContractCheckEnsures,
         }
     }
 }
 
 impl<'hir, A> FromHir<'hir, &'hir hir::Ty<'hir, A>> for HirTy {
     fn from_hir(value: &'hir hir::Ty<'hir, A>, tcx: TyCtxt<'hir>) -> Self {
+        match value.kind {
+            hir::TyKind::InferDelegation(_) => unsupported(tcx, value.span, "delegations"),
+            hir::TyKind::UnsafeBinder(_) => unsupported(tcx, value.span, "unsafe binders"),
+            hir::TyKind::TraitAscription(_) => {
+                unsupported(tcx, value.span, "`impl Trait` types of local variables")
+            }
+            hir::TyKind::FieldOf(..) => unsupported(tcx, value.span, "field representing types"),
+            hir::TyKind::View(..) => unsupported(tcx, value.span, "view types"),
+            _ => {}
+        }
         HirTy {
             hir_id: value.hir_id.into(),
             kind: Box::new((&value.kind).hir_into(tcx)),
@@ -1092,10 +1095,6 @@ impl<'hir, A> FromHir<'hir, &'hir hir::Ty<'hir, A>> for HirTy {
 impl<'hir, A> FromHir<'hir, &'hir hir::TyKind<'hir, A>> for HirTyKind {
     fn from_hir(value: &'hir hir::TyKind<'hir, A>, tcx: TyCtxt<'hir>) -> Self {
         match value {
-            hir::TyKind::InferDelegation(id, kind) => Self::InferDelegation {
-                def_id: id.into(),
-                kind: kind.into(),
-            },
             hir::TyKind::Slice(ty) => Self::Slice {
                 ty: (*ty).hir_into(tcx),
             },
@@ -1103,14 +1102,16 @@ impl<'hir, A> FromHir<'hir, &'hir hir::TyKind<'hir, A>> for HirTyKind {
                 ty: (*ty).hir_into(tcx),
                 len: (*l).hir_into(tcx),
             },
-            hir::TyKind::Ptr(ty) => Self::Ptr {
-                ty: ty.hir_into(tcx),
+            hir::TyKind::Ptr(ty, m) => Self::Ptr {
+                ty: (*ty).hir_into(tcx),
+                r#mut: m.is_mut(),
             },
-            hir::TyKind::Ref(l, ty) => Self::Ref {
+            hir::TyKind::Ref(l, ty, m) => Self::Ref {
                 lifetime: (*l).into(),
-                ty: ty.hir_into(tcx),
+                ty: (*ty).hir_into(tcx),
+                r#mut: m.is_mut(),
             },
-            hir::TyKind::BareFn(ty) => Self::BareFn {
+            hir::TyKind::FnPtr(ty) => Self::FnPtr {
                 ty: (*ty).hir_into(tcx),
             },
             hir::TyKind::Never => Self::Never,
@@ -1120,14 +1121,13 @@ impl<'hir, A> FromHir<'hir, &'hir hir::TyKind<'hir, A>> for HirTyKind {
             hir::TyKind::Path(path) => Self::Path {
                 path: path.hir_into(tcx),
             },
-            hir::TyKind::OpaqueDef(..) => Self::OpaqueDef,
+            hir::TyKind::OpaqueDef(ty) => Self::OpaqueDef {
+                ty: (*ty).hir_into(tcx),
+            },
             hir::TyKind::TraitObject(ts, tr) => Self::TraitObject {
                 refs: ts.iter().map(|r| r.hir_into(tcx)).collect(),
                 lifetime: (tr.pointer()).into(),
                 syntax: (&tr.tag()).into(),
-            },
-            hir::TyKind::Typeof(c) => Self::Typeof {
-                r#const: (*c).hir_into(tcx),
             },
             hir::TyKind::Infer(_) => Self::Infer,
             hir::TyKind::Err(_) => Self::Err,
@@ -1135,8 +1135,13 @@ impl<'hir, A> FromHir<'hir, &'hir hir::TyKind<'hir, A>> for HirTyKind {
                 ty: (*ty).hir_into(tcx),
                 pat: (*p).hir_into(tcx),
             },
-            hir::TyKind::UnsafeBinder(..) => todo!("TyKind::UnsafeBinder"),
-            hir::TyKind::TraitAscription(..) => todo!("TyKind::TraitAscription"),
+            // We report an error for these when converting the surrounding
+            // type.
+            hir::TyKind::InferDelegation(_)
+            | hir::TyKind::UnsafeBinder(_)
+            | hir::TyKind::TraitAscription(_)
+            | hir::TyKind::FieldOf(..)
+            | hir::TyKind::View(..) => Self::Err,
         }
     }
 }
@@ -1158,6 +1163,7 @@ impl<'tcx> FromHir<'tcx, hir::TyPatKind<'tcx>> for TyPatKind {
                 start: const_arg.hir_into(tcx),
                 end: const_arg1.hir_into(tcx),
             },
+            rustc_hir::TyPatKind::NotNull => Self::NotNull,
             rustc_hir::TyPatKind::Or(ty_pats) => Self::Or {
                 pats: ty_pats.iter().map(|p| p.hir_into(tcx)).collect(),
             },
@@ -1166,28 +1172,60 @@ impl<'tcx> FromHir<'tcx, hir::TyPatKind<'tcx>> for TyPatKind {
     }
 }
 
-impl From<&hir::InferDelegationKind> for InferDelegationKind {
-    fn from(value: &hir::InferDelegationKind) -> Self {
+impl<'hir> FromHir<'hir, &'hir hir::OpaqueTy<'hir>> for OpaqueTy {
+    fn from_hir(value: &'hir hir::OpaqueTy<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        OpaqueTy {
+            hir_id: value.hir_id.into(),
+            def_id: value.def_id.into(),
+            bounds: value.bounds.hir_into(tcx),
+            origin: value.origin.into(),
+            span: value.span.into(),
+        }
+    }
+}
+
+impl From<hir::OpaqueTyOrigin<HirLocalDefId>> for OpaqueTyOrigin {
+    fn from(value: hir::OpaqueTyOrigin<HirLocalDefId>) -> Self {
         match value {
-            hir::InferDelegationKind::Output => Self::Output,
-            hir::InferDelegationKind::Input(n) => Self::Input { id: *n },
+            hir::OpaqueTyOrigin::FnReturn {
+                parent,
+                in_trait_or_impl,
+            } => Self::FnReturn {
+                parent: parent.into(),
+                in_trait_or_impl: in_trait_or_impl.map(Into::into),
+            },
+            hir::OpaqueTyOrigin::AsyncFn {
+                parent,
+                in_trait_or_impl,
+            } => Self::AsyncFn {
+                parent: parent.into(),
+                in_trait_or_impl: in_trait_or_impl.map(Into::into),
+            },
+            hir::OpaqueTyOrigin::TyAlias {
+                parent,
+                in_assoc_ty,
+            } => Self::TyAlias {
+                parent: parent.into(),
+                in_assoc_ty,
+            },
         }
     }
 }
 
-impl<'hir> FromHir<'hir, &'hir hir::MutTy<'hir>> for MutHirTy {
-    fn from_hir(value: &'hir hir::MutTy<'hir>, tcx: TyCtxt<'hir>) -> Self {
-        MutHirTy {
-            ty: value.ty.hir_into(tcx),
-            mutbl: matches!(value.mutbl, hir::Mutability::Mut),
+impl From<hir::RpitContext> for RpitContext {
+    fn from(value: hir::RpitContext) -> Self {
+        match value {
+            hir::RpitContext::Trait => Self::Trait,
+            hir::RpitContext::TraitImpl => Self::TraitImpl,
         }
     }
 }
 
-impl<'hir> FromHir<'hir, &'hir hir::BareFnTy<'hir>> for BareFnHirTy {
-    fn from_hir(value: &'hir hir::BareFnTy<'hir>, tcx: TyCtxt<'hir>) -> Self {
-        BareFnHirTy {
-            safety: matches!(value.safety, hir::Safety::Safe),
+impl<'hir> FromHir<'hir, &'hir hir::FnPtrTy<'hir>> for FnPtrHirTy {
+    fn from_hir(value: &'hir hir::FnPtrTy<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        FnPtrHirTy {
+            safety: value.safety.is_safe(),
+            abi: value.abi.name().to_string(),
             generic_params: value.generic_params.hir_into(tcx),
             decl: value.decl.hir_into(tcx),
             param_idents: value
@@ -1204,7 +1242,6 @@ impl From<&rustc_ast::TraitObjectSyntax> for TraitObjectSyntax {
     fn from(value: &rustc_ast::TraitObjectSyntax) -> Self {
         match value {
             rustc_ast::TraitObjectSyntax::Dyn => Self::Dyn,
-            rustc_ast::TraitObjectSyntax::DynStar => Self::DynStar,
             rustc_ast::TraitObjectSyntax::None => Self::None,
         }
     }
@@ -1212,32 +1249,7 @@ impl From<&rustc_ast::TraitObjectSyntax> for TraitObjectSyntax {
 
 impl<'hir> FromHir<'hir, &'hir hir::def::Res> for Res {
     fn from_hir(value: &'hir hir::def::Res, _: TyCtxt<'hir>) -> Self {
-        match value {
-            hir::def::Res::Def(kind, id) => Self::Def {
-                def: Def {
-                    kind: kind.into(),
-                    id: id.into(),
-                },
-            },
-            hir::def::Res::PrimTy(ty) => Self::PrimTy { ty: ty.into() },
-            hir::def::Res::SelfTyParam { trait_ } => Self::SelfTyParam {
-                trait_: trait_.into(),
-            },
-            hir::def::Res::SelfTyAlias {
-                alias_to,
-                forbid_generic,
-                is_trait_impl,
-            } => Self::SelfTyAlias {
-                alias_to: alias_to.into(),
-                forbid_generic: *forbid_generic,
-                is_trait_impl: *is_trait_impl,
-            },
-            hir::def::Res::SelfCtor(id) => Self::SelfCtor(id.into()),
-            hir::def::Res::Local(id) => Self::Local { id: id.into() },
-            hir::def::Res::ToolMod => Self::ToolMod,
-            hir::def::Res::NonMacroAttr(kind) => Self::NonMacroAttr(kind.into()),
-            hir::def::Res::Err => Self::Err,
-        }
+        (*value).into()
     }
 }
 
@@ -1308,12 +1320,13 @@ impl From<&hir::def::DefKind> for DefKind {
             },
             hir::def::DefKind::AssocFn => Self::AssocFn,
             hir::def::DefKind::AssocConst => Self::AssocConst,
-            hir::def::DefKind::Macro(kind) => Self::Macro { kind: kind.into() },
+            hir::def::DefKind::Macro(kinds) => Self::Macro {
+                kinds: (*kinds).into(),
+            },
             hir::def::DefKind::ExternCrate => Self::ExternCrate,
             hir::def::DefKind::Use => Self::Use,
             hir::def::DefKind::ForeignMod => Self::ForeignMod,
             hir::def::DefKind::AnonConst => Self::AnonConst,
-            hir::def::DefKind::InlineConst => Self::InlineConst,
             hir::def::DefKind::OpaqueTy => Self::OpaqueTy,
             hir::def::DefKind::Field => Self::Field,
             hir::def::DefKind::LifetimeParam => Self::LifetimeParam,
@@ -1323,6 +1336,7 @@ impl From<&hir::def::DefKind> for DefKind {
             },
             hir::def::DefKind::Closure => Self::Closure,
             hir::def::DefKind::SyntheticCoroutineBody => Self::SyntheticCoroutineBody,
+            hir::def::DefKind::TestBinderConstraints => Self::TestBinderConstraints,
         }
     }
 }
@@ -1336,12 +1350,12 @@ impl From<&hir::def::CtorOf> for CtorOf {
     }
 }
 
-impl From<&rustc_span::MacroKind> for MacroKind {
-    fn from(value: &rustc_span::MacroKind) -> Self {
-        match value {
-            rustc_span::MacroKind::Bang => Self::Bang,
-            rustc_span::MacroKind::Attr => Self::Attr,
-            rustc_span::MacroKind::Derive => Self::Derive,
+impl From<hir::def::MacroKinds> for MacroKinds {
+    fn from(value: hir::def::MacroKinds) -> Self {
+        MacroKinds {
+            bang: value.contains(hir::def::MacroKinds::BANG),
+            attr: value.contains(hir::def::MacroKinds::ATTR),
+            derive: value.contains(hir::def::MacroKinds::DERIVE),
         }
     }
 }
@@ -1414,7 +1428,7 @@ impl From<&rustc_span::def_id::CrateNum> for CrateNum {
 impl From<&hir::def::NonMacroAttrKind> for NonMacroAttrKind {
     fn from(value: &hir::def::NonMacroAttrKind) -> Self {
         match value {
-            hir::def::NonMacroAttrKind::Builtin(s) => Self::Builtin(s.into()),
+            hir::def::NonMacroAttrKind::Builtin(s) => Self::Builtin { name: s.into() },
             hir::def::NonMacroAttrKind::Tool => Self::Tool,
             hir::def::NonMacroAttrKind::DeriveHelper => Self::DeriveHelper,
             hir::def::NonMacroAttrKind::DeriveHelperCompat => Self::DeriveHelperCompat,
@@ -1427,7 +1441,6 @@ impl<'hir> FromHir<'hir, &'hir hir::AnonConst> for AnonConst {
         AnonConst {
             hir_id: value.hir_id.into(),
             def_id: value.def_id.into(),
-            body_id: value.body,
             body: tcx.hir_body(value.body).hir_into(tcx),
             span: value.span.into(),
         }
@@ -1437,6 +1450,7 @@ impl<'hir> FromHir<'hir, &'hir hir::AnonConst> for AnonConst {
 impl<'hir> FromHir<'hir, &'hir hir::Body<'hir>> for Body {
     fn from_hir(value: &'hir hir::Body<'hir>, tcx: TyCtxt<'hir>) -> Self {
         Body {
+            id: value.id(),
             params: value.params.hir_into(tcx),
             value: value.value.hir_into(tcx),
         }
@@ -1456,6 +1470,14 @@ impl<'hir> FromHir<'hir, &'hir hir::Param<'hir>> for Param {
 
 impl<'hir> FromHir<'hir, &'hir hir::Pat<'hir>> for Pat {
     fn from_hir(value: &'hir hir::Pat<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        if let hir::PatKind::Ref(_, rustc_ast::Pinnedness::Pinned, _)
+        | hir::PatKind::Binding(
+            hir::BindingMode(hir::ByRef::Yes(rustc_ast::Pinnedness::Pinned, _), _),
+            ..,
+        ) = value.kind
+        {
+            unsupported(tcx, value.span, "pinned reference patterns");
+        }
         Pat {
             hir_id: value.hir_id.into(),
             kind: Box::new((&value.kind).hir_into(tcx)),
@@ -1478,7 +1500,7 @@ impl<'hir> FromHir<'hir, &'hir hir::PatKind<'hir>> for PatKind {
             hir::PatKind::Struct(path, fs, rest) => Self::Struct {
                 path: path.hir_into(tcx),
                 fields: (*fs).hir_into(tcx),
-                rest: *rest,
+                rest: rest.map(Into::into),
             },
             hir::PatKind::TupleStruct(path, ps, ddp) => Self::TupleStruct {
                 path: path.hir_into(tcx),
@@ -1493,13 +1515,10 @@ impl<'hir> FromHir<'hir, &'hir hir::PatKind<'hir>> for PatKind {
                 pats: (*ps).hir_into(tcx),
                 dot_dot_pos: ddp.into(),
             },
-            hir::PatKind::Box(p) => Self::Box {
-                pat: (*p).hir_into(tcx),
-            },
             hir::PatKind::Deref(p) => Self::Deref {
                 pat: (*p).hir_into(tcx),
             },
-            hir::PatKind::Ref(p, m) => Self::Ref {
+            hir::PatKind::Ref(p, _, m) => Self::Ref {
                 pat: (*p).hir_into(tcx),
                 r#mut: matches!(m, hir::Mutability::Mut),
             },
@@ -1540,11 +1559,8 @@ impl<'tcx> FromHir<'tcx, &'tcx hir::PatExprKind<'tcx>> for PatExprKind {
     fn from_hir(value: &'tcx hir::PatExprKind<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         match value {
             rustc_hir::PatExprKind::Lit { lit, negated } => Self::Lit {
-                lit: (*lit).into(),
+                lit: lit.into(),
                 negated: *negated,
-            },
-            rustc_hir::PatExprKind::ConstBlock(const_block) => Self::ConstBlock {
-                block: const_block.hir_into(tcx),
             },
             rustc_hir::PatExprKind::Path(qpath) => Self::Path {
                 path: qpath.hir_into(tcx),
@@ -1565,8 +1581,8 @@ impl From<&hir::BindingMode> for BindingMode {
 impl From<hir::ByRef> for ByRef {
     fn from(value: hir::ByRef) -> Self {
         match value {
-            hir::ByRef::Yes(hir::Mutability::Mut) => ByRef::Yes { r#mut: true },
-            hir::ByRef::Yes(hir::Mutability::Not) => ByRef::Yes { r#mut: false },
+            hir::ByRef::Yes(_, hir::Mutability::Mut) => ByRef::Yes { r#mut: true },
+            hir::ByRef::Yes(_, hir::Mutability::Not) => ByRef::Yes { r#mut: false },
             hir::ByRef::No => ByRef::No,
         }
     }
@@ -1595,6 +1611,16 @@ impl From<&hir::DotDotPos> for DotDotPos {
 
 impl<'hir> FromHir<'hir, &'hir hir::Expr<'hir>> for Expr {
     fn from_hir(value: &'hir hir::Expr<'hir>, tcx: TyCtxt<'hir>) -> Self {
+        match value.kind {
+            hir::ExprKind::UnsafeBinderCast(..) => {
+                unsupported(tcx, value.span, "unsafe binder casts")
+            }
+            hir::ExprKind::RawHandle(_) => unsupported(tcx, value.span, "raw handles"),
+            hir::ExprKind::AddrOf(hir::BorrowKind::Pin, ..) => {
+                unsupported(tcx, value.span, "pinned borrows")
+            }
+            _ => {}
+        }
         if let Some(body_id) = get_ghost_expr(tcx, value) {
             convert_ghost_block(tcx, body_id)
         } else if let Some(body_id) = get_snapshot_expr(tcx, value) {
@@ -1651,7 +1677,7 @@ impl<'hir> FromHir<'hir, &'hir hir::ExprKind<'hir>> for ExprKind {
                 op: op.into(),
                 expr: (*e).hir_into(tcx),
             },
-            hir::ExprKind::Lit(l) => Self::Lit { lit: (*l).into() },
+            hir::ExprKind::Lit(l) => Self::Lit { lit: l.into() },
             hir::ExprKind::Cast(e, ty) => Self::Cast {
                 expr: (*e).hir_into(tcx),
                 ty: (*ty).hir_into(tcx),
@@ -1750,7 +1776,9 @@ impl<'hir> FromHir<'hir, &'hir hir::ExprKind<'hir>> for ExprKind {
                 expr: (*e).hir_into(tcx),
                 span: (*span).into(),
             },
-            hir::ExprKind::UnsafeBinderCast(..) => todo!("Unsafe binder cast"),
+            // We report an error for these when converting the surrounding
+            // expression.
+            hir::ExprKind::UnsafeBinderCast(..) | hir::ExprKind::RawHandle(_) => Self::Err,
             hir::ExprKind::Err(_) => Self::Err,
         }
     }
@@ -1792,6 +1820,7 @@ impl<'hir> FromHir<'hir, &'hir hir::StructTailExpr<'hir>> for StructTailExpr {
             rustc_hir::StructTailExpr::DefaultFields(span) => Self::DefaultFields {
                 span: (*span).into(),
             },
+            rustc_hir::StructTailExpr::NoneWithError(_) => Self::NoneWithError,
         }
     }
 }
@@ -1833,11 +1862,11 @@ impl From<&rustc_ast::LitKind> for LitKind {
                 style: sty.into(),
             },
             rustc_ast::LitKind::ByteStr(bytes, sty) => Self::ByteStr {
-                bytes: (*bytes).iter().copied().collect(),
+                bytes: bytes.as_byte_str().to_vec(),
                 style: sty.into(),
             },
             rustc_ast::LitKind::CStr(bytes, sty) => Self::CStr {
-                bytes: (*bytes).iter().copied().collect(),
+                bytes: bytes.as_byte_str().to_vec(),
                 style: sty.into(),
             },
             rustc_ast::LitKind::Byte(b) => Self::Byte { byte: *b },
@@ -1936,14 +1965,20 @@ impl<'hir> FromHir<'hir, &'hir hir::Closure<'hir>> for Closure {
         Closure {
             def_id: value.def_id.into(),
             binder: value.binder.into(),
-            constness: matches!(value.constness, hir::Constness::Const),
+            constness: is_const(value.constness),
             capture_clause: value.capture_clause.into(),
             bound_generic_params: value.bound_generic_params.hir_into(tcx),
             fn_decl: value.fn_decl.hir_into(tcx),
-            body_id: value.body,
             body: tcx.hir_body(value.body).hir_into(tcx),
             fn_decl_span: value.fn_decl_span.into(),
             fn_arg_span: value.fn_arg_span.map(Into::into),
+            explicit_captures: value
+                .explicit_captures
+                .iter()
+                .map(|c| ExplicitCapture {
+                    var_hir_id: c.var_hir_id.into(),
+                })
+                .collect(),
         }
     }
 }
@@ -1973,9 +2008,9 @@ impl<'hir> FromHir<'hir, &'hir hir::FnDecl<'hir>> for FnDecl {
         FnDecl {
             inputs: value.inputs.hir_into(tcx),
             output: value.output.hir_into(tcx),
-            c_variadic: value.c_variadic,
-            implicit_self: value.implicit_self.into(),
-            lifetime_elision_allowed: value.lifetime_elision_allowed,
+            c_variadic: value.c_variadic(),
+            implicit_self: value.implicit_self().into(),
+            lifetime_elision_allowed: value.lifetime_elision_allowed(),
         }
     }
 }
@@ -2069,6 +2104,7 @@ impl<'hir> FromHir<'hir, &'hir hir::StmtKind<'hir>> for StmtKind {
 impl<'hir> FromHir<'hir, &'hir hir::LetStmt<'hir>> for LetStmt {
     fn from_hir(value: &'hir hir::LetStmt<'hir>, tcx: TyCtxt<'hir>) -> Self {
         LetStmt {
+            super_: value.super_.map(Into::into),
             pat: value.pat.hir_into(tcx),
             ty: value.ty.map(|ty| ty.hir_into(tcx)),
             init: value.init.map(|e| e.hir_into(tcx)),
@@ -2086,7 +2122,7 @@ impl From<hir::LocalSource> for LocalSource {
             hir::LocalSource::Normal => Self::Normal,
             hir::LocalSource::AsyncFn => Self::AsyncFn,
             hir::LocalSource::AwaitDesugar => Self::AwaitDesugar,
-            hir::LocalSource::AssignDesugar(sp) => Self::AssignDesugar { span: sp.into() },
+            hir::LocalSource::AssignDesugar => Self::AssignDesugar,
             hir::LocalSource::Contract => Self::Contract,
         }
     }
@@ -2191,6 +2227,10 @@ impl From<&hir::InferArg> for InferArg {
         InferArg {
             hir_id: value.hir_id.into(),
             span: value.span.into(),
+            kind: match value.kind {
+                hir::InferArgKind::TypeOrConst => InferArgKind::TypeOrConst,
+                hir::InferArgKind::Const => InferArgKind::Const,
+            },
         }
     }
 }
@@ -2242,7 +2282,7 @@ impl From<hir::LifetimeKind> for LifetimeKind {
         match value {
             hir::LifetimeKind::Param(ldid) => Self::Param { id: ldid.into() },
             hir::LifetimeKind::ImplicitObjectLifetimeDefault => Self::ImplicitObjectLifetimeDefault,
-            hir::LifetimeKind::Error => Self::Error,
+            hir::LifetimeKind::Error(_) => Self::Error,
             hir::LifetimeKind::Infer => Self::Infer,
             hir::LifetimeKind::Static => Self::Static,
         }
@@ -2276,9 +2316,9 @@ impl From<hir::AngleBrackets> for AngleBrackets {
 impl From<hir::LifetimeSyntax> for LifetimeSyntax {
     fn from(value: hir::LifetimeSyntax) -> Self {
         match value {
-            rustc_hir::LifetimeSyntax::Hidden => Self::Hidden,
-            rustc_hir::LifetimeSyntax::Anonymous => Self::Anonymous,
-            rustc_hir::LifetimeSyntax::Named => Self::Named,
+            rustc_hir::LifetimeSyntax::Implicit => Self::Implicit,
+            rustc_hir::LifetimeSyntax::ExplicitAnonymous => Self::ExplicitAnonymous,
+            rustc_hir::LifetimeSyntax::ExplicitBound => Self::ExplicitBound,
         }
     }
 }
@@ -2300,50 +2340,57 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Ty<'tcx>> for Ty {
         match value.kind() {
             rustc_type_ir::TyKind::Bool => Self::Bool,
             rustc_type_ir::TyKind::Char => Self::Char,
-            rustc_type_ir::TyKind::Int(int_ty) => Self::Int { ty: int_ty.into() },
-            rustc_type_ir::TyKind::Uint(uint_ty) => Self::Uint { ty: uint_ty.into() },
+            rustc_type_ir::TyKind::Int(int_ty) => Self::Int {
+                ty: (&int_ty).into(),
+            },
+            rustc_type_ir::TyKind::Uint(uint_ty) => Self::Uint {
+                ty: (&uint_ty).into(),
+            },
             rustc_type_ir::TyKind::Float(float_ty) => Self::Float {
-                ty: float_ty.into(),
+                ty: (&float_ty).into(),
             },
             rustc_type_ir::TyKind::Adt(def, args) => Self::Adt {
-                def: convert_adt_def(def, tcx, value),
+                def_id: (&def.did()).into(),
                 args: args.iter().map(|a| (&a).hir_into(tcx)).collect(),
             },
-            rustc_type_ir::TyKind::Foreign(did) => Self::Foreign { def_id: did.into() },
+            rustc_type_ir::TyKind::Foreign(did) => Self::Foreign {
+                def_id: (&did).into(),
+            },
             rustc_type_ir::TyKind::Str => Self::Str,
             rustc_type_ir::TyKind::Array(ty, len) => Self::Array {
-                ty: Box::new(ty.hir_into(tcx)),
-                len: Box::new(len.hir_into(tcx)),
+                ty: Box::new((&ty).hir_into(tcx)),
+                len: Box::new((&len).hir_into(tcx)),
             },
             rustc_type_ir::TyKind::Pat(ty, pat) => Self::Pat {
-                ty: Box::new(ty.hir_into(tcx)),
-                pat: Box::new(pat.hir_into(tcx)),
+                ty: Box::new((&ty).hir_into(tcx)),
+                pat: Box::new((&pat).hir_into(tcx)),
             },
             rustc_type_ir::TyKind::Slice(ty) => Self::Slice {
-                ty: Box::new(ty.hir_into(tcx)),
+                ty: Box::new((&ty).hir_into(tcx)),
             },
             rustc_type_ir::TyKind::RawPtr(ty, mutability) => Self::RawPtr {
-                ty: Box::new(ty.hir_into(tcx)),
-                r#mut: mut_to_bool(mutability),
+                ty: Box::new((&ty).hir_into(tcx)),
+                r#mut: mutability.is_mut(),
             },
-            rustc_type_ir::TyKind::Ref(_, ty, mutability) => Self::Ref {
-                ty: Box::new(ty.hir_into(tcx)),
-                r#mut: mut_to_bool(mutability),
+            rustc_type_ir::TyKind::Ref(region, ty, mutability) => Self::Ref {
+                region: region.into(),
+                ty: Box::new((&ty).hir_into(tcx)),
+                r#mut: mutability.is_mut(),
             },
             rustc_type_ir::TyKind::FnDef(did, args) => Self::FnDef {
-                def_id: did.into(),
-                args: args.iter().map(|a| a.unpack().hir_into(tcx)).collect(),
+                def_id: (&did).into(),
+                args: (&args).hir_into(tcx),
             },
             rustc_type_ir::TyKind::FnPtr(binder, fn_header) => Self::FnPtr {
-                binder: binder.hir_into(tcx),
-                header: fn_header.into(),
+                binder: (&binder).hir_into(tcx),
+                header: (&fn_header).into(),
             },
-            rustc_type_ir::TyKind::Dynamic(binders, _, dyn_kind) => Self::Dynamic {
+            rustc_type_ir::TyKind::Dynamic(binders, region) => Self::Dynamic {
                 binders: binders.into_iter().map(|b| (&b).hir_into(tcx)).collect(),
-                kind: dyn_kind.into(),
+                region: region.into(),
             },
             rustc_type_ir::TyKind::Closure(did, args) => Self::Closure {
-                def_id: did.into(),
+                def_id: (&did).into(),
                 args: args.into_iter().map(|a| (&a).hir_into(tcx)).collect(),
             },
             rustc_type_ir::TyKind::CoroutineClosure(..) => Self::CoroutineClosure {},
@@ -2353,64 +2400,62 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Ty<'tcx>> for Ty {
             rustc_type_ir::TyKind::Tuple(tys) => Self::Tuple {
                 tys: tys.iter().map(|ty| (&ty).hir_into(tcx)).collect(),
             },
-            rustc_type_ir::TyKind::Alias(alias_ty_kind, alias_ty) => Self::Alias {
-                kind: alias_ty_kind.into(),
-                ty: alias_ty.hir_into(tcx),
+            rustc_type_ir::TyKind::Alias(is_rigid, alias_ty) => Self::Alias {
+                is_rigid: matches!(is_rigid, rustc_type_ir::IsRigid::Yes),
+                ty: (&alias_ty).hir_into(tcx),
             },
-            rustc_type_ir::TyKind::Param(p) => Self::Param { ty: p.into() },
+            rustc_type_ir::TyKind::Param(p) => Self::Param { ty: (&p).into() },
             rustc_type_ir::TyKind::Bound(debruijn_index, ty) => Self::Bound {
                 idx: debruijn_index.into(),
-                ty: ty.into(),
+                ty: (&ty).into(),
             },
             rustc_type_ir::TyKind::Placeholder(p) => Self::Placeholder {
-                placeholder: p.hir_into(tcx),
+                placeholder: p.into(),
             },
             rustc_type_ir::TyKind::Infer(_) => {
-                // panic!("Infer types should probably not be encountered at this point")
+                // panic!("Infer types should probably not be encountered at
+                // this point")
                 Self::Infer {}
             }
-            rustc_type_ir::TyKind::UnsafeBinder(..) => todo!("Ty::UnsafeBinder"),
+            rustc_type_ir::TyKind::UnsafeBinder(..) | rustc_type_ir::TyKind::View(..) => {
+                tcx.dcx()
+                    .err(format!("the type `{value}` is not supported by RML"));
+                Self::Error
+            }
             rustc_type_ir::TyKind::Error(_) => Self::Error,
         }
     }
 }
 
-fn convert_adt_def<'tcx>(
+pub(super) fn convert_adt_def<'tcx>(
     value: &rustc_middle::ty::AdtDef<'tcx>,
     tcx: TyCtxt<'tcx>,
-    ty: &rustc_middle::ty::Ty<'tcx>,
 ) -> AdtDef {
     let og_variants = value.variants();
     let mut variants = HashMap::with_capacity(og_variants.len());
     for idx in og_variants.indices() {
         let def = &og_variants[idx];
-        variants.insert(VariantIdx(idx.as_u32()), convert_variant_def(def, tcx, ty));
+        variants.insert(VariantIdx(idx.as_u32()), convert_variant_def(def, tcx));
     }
-    let item = if value.did().is_local() {
-        None
-    } else {
-        Some(tcx.generics_of(value.did()).into())
-    };
     AdtDef {
         did: (&value.did()).into(),
         variants,
         flags: AdtFlags(value.flags().bits()),
         kind: value.adt_kind().into(),
         path_str: tcx.def_path_str(value.did()),
-        foreign_generics: item,
+        generics: tcx.generics_of(value.did()).into(),
     }
 }
 
 fn convert_variant_def<'tcx>(
     value: &rustc_middle::ty::VariantDef,
     tcx: TyCtxt<'tcx>,
-    ty: &rustc_middle::ty::Ty<'tcx>,
 ) -> VariantDef {
     let og_fields = &value.fields;
     let mut fields = HashMap::with_capacity(og_fields.len());
     for idx in og_fields.indices() {
         let def = &og_fields[idx];
-        fields.insert(FieldIdx(idx.as_u32()), convert_field_def(def, tcx, ty));
+        fields.insert(FieldIdx(idx.as_u32()), convert_field_def(def, tcx));
     }
     VariantDef {
         def_id: (&value.def_id).into(),
@@ -2424,19 +2469,15 @@ fn convert_variant_def<'tcx>(
     }
 }
 
-fn convert_field_def<'tcx>(
-    value: &rustc_middle::ty::FieldDef,
-    tcx: TyCtxt<'tcx>,
-    ty: &rustc_middle::ty::Ty<'tcx>,
-) -> TyFieldDef {
-    let rustc_middle::ty::TyKind::Adt(_, args) = ty.kind() else {
-        panic!("expected ADT")
-    };
+fn convert_field_def<'tcx>(value: &rustc_middle::ty::FieldDef, tcx: TyCtxt<'tcx>) -> TyFieldDef {
     TyFieldDef {
         did: (&value.did).into(),
         name: value.name.into(),
-        inst_ty: (&value.ty(tcx, args)).hir_into(tcx),
-        ty: (&tcx.type_of(value.did).instantiate_identity()).hir_into(tcx),
+        ty: (&tcx
+            .type_of(value.did)
+            .instantiate_identity()
+            .skip_normalization())
+            .hir_into(tcx),
     }
 }
 
@@ -2481,10 +2522,10 @@ impl From<&rustc_middle::ty::GenericParamDefKind> for TyGenericParamDefKind {
             },
             rustc_middle::ty::GenericParamDefKind::Const {
                 has_default,
-                synthetic,
+                arg_pos,
             } => Self::Const {
                 has_default: *has_default,
-                synthetic: *synthetic,
+                arg_pos: *arg_pos,
             },
         }
     }
@@ -2522,11 +2563,12 @@ impl From<rustc_middle::ty::VariantDiscr> for VariantDiscr {
 
 impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Pattern<'tcx>> for Pattern {
     fn from_hir(value: &rustc_middle::ty::Pattern<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
-        match value.0.0 {
+        match *value.0.0 {
             rustc_middle::ty::PatternKind::Range { start, end } => Self::Range {
-                start: start.hir_into(tcx),
-                end: end.hir_into(tcx),
+                start: (&start).hir_into(tcx),
+                end: (&end).hir_into(tcx),
             },
+            rustc_middle::ty::PatternKind::NotNull => Self::NotNull,
             rustc_middle::ty::PatternKind::Or(pats) => Self::Or {
                 pats: pats.iter().map(|p| (&p).hir_into(tcx)).collect(),
             },
@@ -2549,9 +2591,10 @@ impl<'tcx> FromHir<'tcx, rustc_middle::ty::FnSigTys<TyCtxt<'tcx>>> for FnSigTys 
 impl<'tcx> From<&rustc_type_ir::FnHeader<TyCtxt<'tcx>>> for FnHeader {
     fn from(value: &rustc_type_ir::FnHeader<TyCtxt<'tcx>>) -> Self {
         Self {
-            safety: matches!(value.safety, rustc_hir::Safety::Safe),
+            safety: value.safety().is_safe(),
             constness: false,
             asyncness: false,
+            abi: value.abi().name().to_string(),
         }
     }
 }
@@ -2571,6 +2614,12 @@ impl<'tcx> FromHir<'tcx, rustc_middle::ty::ExistentialPredicate<'tcx>> for Exist
                 def_id: (&did).into(),
             },
         }
+    }
+}
+
+impl<'tcx> FromHir<'tcx, rustc_middle::ty::GenericArgs<'tcx>> for Vec<GenericTyArgKind> {
+    fn from_hir(value: rustc_middle::ty::GenericArgs<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
+        value.iter().map(|a| (&a).hir_into(tcx)).collect()
     }
 }
 
@@ -2595,7 +2644,7 @@ impl<'tcx> FromHir<'tcx, rustc_middle::ty::ExistentialProjection<'tcx>> for Exis
 
 impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Term<'tcx>> for TyTerm {
     fn from_hir(value: &rustc_middle::ty::Term<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
-        match &value.unpack() {
+        match &value.kind() {
             rustc_type_ir::TermKind::Ty(ty) => Self::Ty {
                 ty: ty.hir_into(tcx),
             },
@@ -2616,8 +2665,8 @@ where
     }
 }
 
-impl From<rustc_middle::ty::BoundVariableKind> for BoundVarKind {
-    fn from(value: rustc_middle::ty::BoundVariableKind) -> Self {
+impl From<rustc_middle::ty::BoundVariableKind<'_>> for BoundVarKind {
+    fn from(value: rustc_middle::ty::BoundVariableKind<'_>) -> Self {
         match value {
             rustc_middle::ty::BoundVariableKind::Ty(bound_ty_kind) => Self::Ty {
                 kind: bound_ty_kind.into(),
@@ -2630,24 +2679,81 @@ impl From<rustc_middle::ty::BoundVariableKind> for BoundVarKind {
     }
 }
 
-impl From<rustc_middle::ty::BoundRegionKind> for BoundRegionKind {
-    fn from(value: rustc_middle::ty::BoundRegionKind) -> Self {
+impl From<rustc_middle::ty::BoundRegionKind<'_>> for BoundRegionKind {
+    fn from(value: rustc_middle::ty::BoundRegionKind<'_>) -> Self {
         match value {
             rustc_middle::ty::BoundRegionKind::Anon => Self::Anon,
-            rustc_middle::ty::BoundRegionKind::Named(def_id, symbol) => Self::Named {
+            rustc_middle::ty::BoundRegionKind::NamedForPrinting(name) => {
+                Self::NamedForPrinting { name: name.into() }
+            }
+            rustc_middle::ty::BoundRegionKind::Named(def_id) => Self::Named {
                 def_id: (&def_id).into(),
-                symbol: symbol.into(),
             },
             rustc_middle::ty::BoundRegionKind::ClosureEnv => Self::ClosureEnv,
         }
     }
 }
 
-impl From<&rustc_middle::ty::DynKind> for DynKind {
-    fn from(value: &rustc_middle::ty::DynKind) -> Self {
+impl From<rustc_middle::ty::Region<'_>> for Region {
+    fn from(value: rustc_middle::ty::Region<'_>) -> Self {
+        match value.kind() {
+            rustc_type_ir::RegionKind::ReEarlyParam(param) => Self::EarlyParam {
+                param: EarlyParamRegion {
+                    index: param.index,
+                    name: param.name.into(),
+                },
+            },
+            rustc_type_ir::RegionKind::ReBound(idx, region) => Self::Bound {
+                idx: idx.into(),
+                region: region.into(),
+            },
+            rustc_type_ir::RegionKind::ReLateParam(param) => Self::LateParam {
+                param: LateParamRegion {
+                    scope: (&param.scope).into(),
+                    kind: param.kind.into(),
+                },
+            },
+            rustc_type_ir::RegionKind::ReStatic => Self::Static,
+            rustc_type_ir::RegionKind::ReVar(_) => Self::Var,
+            rustc_type_ir::RegionKind::RePlaceholder(p) => Self::Placeholder {
+                placeholder: p.into(),
+            },
+            rustc_type_ir::RegionKind::ReErased => Self::Erased,
+            rustc_type_ir::RegionKind::ReError(_) => Self::Error,
+        }
+    }
+}
+
+impl From<rustc_middle::ty::BoundRegion<'_>> for BoundRegion {
+    fn from(value: rustc_middle::ty::BoundRegion<'_>) -> Self {
+        Self {
+            var: value.var.into(),
+            kind: value.kind.into(),
+        }
+    }
+}
+
+impl From<rustc_middle::ty::LateParamRegionKind> for LateParamRegionKind {
+    fn from(value: rustc_middle::ty::LateParamRegionKind) -> Self {
         match value {
-            rustc_type_ir::DynKind::Dyn => Self::Dyn,
-            rustc_type_ir::DynKind::DynStar => Self::DynStar,
+            rustc_middle::ty::LateParamRegionKind::Anon(index) => Self::Anon { index },
+            rustc_middle::ty::LateParamRegionKind::NamedAnon(index, name) => Self::NamedAnon {
+                index,
+                name: name.into(),
+            },
+            rustc_middle::ty::LateParamRegionKind::Named(def_id) => Self::Named {
+                def_id: (&def_id).into(),
+            },
+            rustc_middle::ty::LateParamRegionKind::ClosureEnv => Self::ClosureEnv,
+        }
+    }
+}
+
+impl From<rustc_type_ir::BoundVarIndexKind> for BoundVarIndexKind {
+    fn from(value: rustc_type_ir::BoundVarIndexKind) -> Self {
+        match value {
+            rustc_type_ir::BoundVarIndexKind::Bound(idx) => Self::Bound { idx: (&idx).into() },
+            rustc_type_ir::BoundVarIndexKind::Canonical => Self::Canonical,
         }
     }
 }
@@ -2667,8 +2773,8 @@ impl From<&rustc_type_ir::DebruijnIndex> for DebruijnIndex {
     }
 }
 
-impl From<&rustc_middle::ty::BoundTy> for BoundTy {
-    fn from(value: &rustc_middle::ty::BoundTy) -> Self {
+impl From<&rustc_middle::ty::BoundTy<'_>> for BoundTy {
+    fn from(value: &rustc_middle::ty::BoundTy<'_>) -> Self {
         Self {
             var: value.var.into(),
             kind: value.kind.into(),
@@ -2676,70 +2782,32 @@ impl From<&rustc_middle::ty::BoundTy> for BoundTy {
     }
 }
 
-impl From<rustc_middle::ty::BoundTyKind> for BoundTyKind {
-    fn from(value: rustc_middle::ty::BoundTyKind) -> Self {
+impl<'tcx> From<rustc_middle::ty::BoundTyKind<'tcx>> for BoundTyKind {
+    fn from(value: rustc_middle::ty::BoundTyKind<'tcx>) -> Self {
         match value {
             rustc_middle::ty::BoundTyKind::Anon => Self::Anon,
-            rustc_middle::ty::BoundTyKind::Param(def_id, symbol) => Self::Param {
+            rustc_middle::ty::BoundTyKind::Param(def_id) => Self::Param {
                 def_id: (&def_id).into(),
-                symbol: symbol.into(),
             },
         }
     }
 }
 
-#[inline]
-fn mut_to_bool(m: &rustc_ast_ir::Mutability) -> bool {
-    match m {
-        rustc_ast::Mutability::Not => false,
-        rustc_ast::Mutability::Mut => true,
-    }
-}
-
-impl From<&rustc_middle::ty::IntTy> for IntTy {
-    fn from(value: &rustc_middle::ty::IntTy) -> Self {
+impl<'tcx> From<rustc_type_ir::AliasTyKind<TyCtxt<'tcx>>> for AliasTyKind {
+    fn from(value: rustc_type_ir::AliasTyKind<TyCtxt<'tcx>>) -> Self {
         match value {
-            rustc_type_ir::IntTy::Isize => Self::Isize,
-            rustc_type_ir::IntTy::I8 => Self::I8,
-            rustc_type_ir::IntTy::I16 => Self::I16,
-            rustc_type_ir::IntTy::I32 => Self::I32,
-            rustc_type_ir::IntTy::I64 => Self::I64,
-            rustc_type_ir::IntTy::I128 => Self::I128,
-        }
-    }
-}
-
-impl From<&rustc_middle::ty::UintTy> for UintTy {
-    fn from(value: &rustc_middle::ty::UintTy) -> Self {
-        match value {
-            rustc_type_ir::UintTy::Usize => Self::Usize,
-            rustc_type_ir::UintTy::U8 => Self::U8,
-            rustc_type_ir::UintTy::U16 => Self::U16,
-            rustc_type_ir::UintTy::U32 => Self::U32,
-            rustc_type_ir::UintTy::U64 => Self::U64,
-            rustc_type_ir::UintTy::U128 => Self::U128,
-        }
-    }
-}
-
-impl From<&rustc_middle::ty::FloatTy> for FloatTy {
-    fn from(value: &rustc_middle::ty::FloatTy) -> Self {
-        match value {
-            rustc_type_ir::FloatTy::F16 => Self::F16,
-            rustc_type_ir::FloatTy::F32 => Self::F32,
-            rustc_type_ir::FloatTy::F64 => Self::F64,
-            rustc_type_ir::FloatTy::F128 => Self::F128,
-        }
-    }
-}
-
-impl From<&rustc_middle::ty::AliasTyKind> for AliasTyKind {
-    fn from(value: &rustc_middle::ty::AliasTyKind) -> Self {
-        match value {
-            rustc_type_ir::AliasTyKind::Projection => Self::Projection,
-            rustc_type_ir::AliasTyKind::Inherent => Self::Inherent,
-            rustc_type_ir::AliasTyKind::Opaque => Self::Opaque,
-            rustc_type_ir::AliasTyKind::Free => Self::Free,
+            rustc_type_ir::AliasTyKind::Projection { def_id } => Self::Projection {
+                def_id: (&def_id).into(),
+            },
+            rustc_type_ir::AliasTyKind::Inherent { def_id } => Self::Inherent {
+                def_id: (&def_id).into(),
+            },
+            rustc_type_ir::AliasTyKind::Opaque { def_id } => Self::Opaque {
+                def_id: (&def_id).into(),
+            },
+            rustc_type_ir::AliasTyKind::Free { def_id } => Self::Free {
+                def_id: (&def_id).into(),
+            },
         }
     }
 }
@@ -2747,26 +2815,8 @@ impl From<&rustc_middle::ty::AliasTyKind> for AliasTyKind {
 impl<'tcx> FromHir<'tcx, &rustc_middle::ty::AliasTy<'tcx>> for AliasTy {
     fn from_hir(value: &rustc_middle::ty::AliasTy<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         Self {
-            args: value
-                .args
-                .iter()
-                .map(|i| i.unpack().hir_into(tcx))
-                .collect(),
-            def_id: (&value.def_id).into(),
-        }
-    }
-}
-
-impl<'tcx> FromHir<'tcx, rustc_middle::ty::GenericArgKind<'tcx>> for GenericTyArgKind {
-    fn from_hir(value: rustc_middle::ty::GenericArgKind<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
-        match value {
-            rustc_type_ir::GenericArgKind::Lifetime(_) => Self::Lifetime,
-            rustc_type_ir::GenericArgKind::Type(ty) => Self::Type {
-                ty: (&ty).hir_into(tcx),
-            },
-            rustc_type_ir::GenericArgKind::Const(c) => Self::Const {
-                r#const: (&c).hir_into(tcx),
-            },
+            kind: value.kind.into(),
+            args: value.args.hir_into(tcx),
         }
     }
 }
@@ -2777,12 +2827,13 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Const<'tcx>> for Const {
             rustc_type_ir::ConstKind::Param(p) => Self::Param { pc: p.into() },
             rustc_type_ir::ConstKind::Infer(_) => Self::Infer,
             rustc_type_ir::ConstKind::Bound(debruijn_index, bv) => Self::Bound {
-                idx: (&debruijn_index).into(),
-                bound_var: bv.into(),
+                idx: debruijn_index.into(),
+                bound_var: bv.var.into(),
             },
             rustc_type_ir::ConstKind::Placeholder(_) => Self::Placeholder,
-            rustc_type_ir::ConstKind::Unevaluated(unevaluated_const) => Self::Unevaluated {
-                uc: unevaluated_const.hir_into(tcx),
+            rustc_type_ir::ConstKind::Alias(is_rigid, alias_const) => Self::Alias {
+                is_rigid: matches!(is_rigid, rustc_type_ir::IsRigid::Yes),
+                ac: alias_const.hir_into(tcx),
             },
             rustc_type_ir::ConstKind::Value(value) => Self::Value {
                 value: value.hir_into(tcx),
@@ -2799,7 +2850,7 @@ impl<'tcx> FromHir<'tcx, rustc_middle::ty::Value<'tcx>> for Value {
     fn from_hir(value: rustc_middle::ty::Value<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         Self {
             ty: (&value.ty).hir_into(tcx),
-            valtree: (&value.valtree).into(),
+            valtree: (&value.valtree).hir_into(tcx),
         }
     }
 }
@@ -2813,24 +2864,46 @@ impl From<rustc_middle::ty::ParamConst> for ParamConst {
     }
 }
 
-impl<'tcx> FromHir<'tcx, rustc_type_ir::UnevaluatedConst<TyCtxt<'tcx>>> for UnevaluatedConst {
-    fn from_hir(value: rustc_type_ir::UnevaluatedConst<TyCtxt<'tcx>>, tcx: TyCtxt<'tcx>) -> Self {
+impl<'tcx> FromHir<'tcx, rustc_middle::ty::AliasConst<'tcx>> for AliasConst {
+    fn from_hir(value: rustc_middle::ty::AliasConst<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         Self {
-            def: (&value.def).into(),
-            args: value.args.deref().hir_into(tcx),
+            kind: value.kind.into(),
+            args: value.args.hir_into(tcx),
         }
     }
 }
 
-impl From<&rustc_middle::ty::ValTree<'_>> for ValTree {
-    fn from(value: &rustc_middle::ty::ValTree<'_>) -> Self {
-        let kind: &rustc_middle::ty::ValTreeKind<'_> = value.deref();
+impl<'tcx> From<rustc_type_ir::AliasConstKind<TyCtxt<'tcx>>> for AliasConstKind {
+    fn from(value: rustc_type_ir::AliasConstKind<TyCtxt<'tcx>>) -> Self {
+        match value {
+            rustc_type_ir::AliasConstKind::Projection { def_id } => Self::Projection {
+                def_id: (&def_id).into(),
+            },
+            rustc_type_ir::AliasConstKind::InherentSelf { def_id } => Self::InherentSelf {
+                def_id: (&def_id).into(),
+            },
+            rustc_type_ir::AliasConstKind::InherentImpl { def_id } => Self::InherentImpl {
+                def_id: (&def_id).into(),
+            },
+            rustc_type_ir::AliasConstKind::Free { def_id } => Self::Free {
+                def_id: (&def_id).into(),
+            },
+            rustc_type_ir::AliasConstKind::Anon { def_id } => Self::Anon {
+                def_id: (&def_id).into(),
+            },
+        }
+    }
+}
+
+impl<'tcx> FromHir<'tcx, &rustc_middle::ty::ValTree<'tcx>> for ValTree {
+    fn from_hir(value: &rustc_middle::ty::ValTree<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
+        let kind: &rustc_middle::ty::ValTreeKind<TyCtxt<'tcx>> = value.deref();
         match kind {
             rustc_middle::ty::ValTreeKind::Leaf(scalar_int) => Self::Leaf {
                 scalar_int: scalar_int.into(),
             },
             rustc_middle::ty::ValTreeKind::Branch(trees) => Self::Branch {
-                branches: trees.into_iter().map(Into::into).collect(),
+                branches: trees.iter().map(|c| (&c).hir_into(tcx)).collect(),
             },
         }
     }
@@ -2849,7 +2922,7 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Expr<'tcx>> for ConstExpr {
     fn from_hir(value: &rustc_middle::ty::Expr<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
         Self {
             kind: value.kind.into(),
-            args: value.args().deref().hir_into(tcx),
+            args: value.args().hir_into(tcx),
         }
     }
 }
@@ -2923,8 +2996,10 @@ impl From<rustc_middle::ty::abstract_const::CastKind> for CastKind {
 
 impl<'tcx> FromHir<'tcx, &rustc_middle::ty::GenericArg<'tcx>> for GenericTyArgKind {
     fn from_hir(value: &rustc_middle::ty::GenericArg<'tcx>, tcx: TyCtxt<'tcx>) -> Self {
-        match value.unpack() {
-            rustc_type_ir::GenericArgKind::Lifetime(_) => Self::Lifetime,
+        match value.kind() {
+            rustc_type_ir::GenericArgKind::Lifetime(region) => Self::Lifetime {
+                region: region.into(),
+            },
             rustc_type_ir::GenericArgKind::Type(ty) => Self::Type {
                 ty: (&ty).hir_into(tcx),
             },
@@ -2935,16 +3010,20 @@ impl<'tcx> FromHir<'tcx, &rustc_middle::ty::GenericArg<'tcx>> for GenericTyArgKi
     }
 }
 
-impl<'tcx> FromHir<'tcx, &rustc_middle::ty::Placeholder<rustc_middle::ty::BoundTy>>
-    for Placeholder<BoundTy>
-{
-    fn from_hir(
-        value: &rustc_middle::ty::Placeholder<rustc_middle::ty::BoundTy>,
-        tcx: TyCtxt<'tcx>,
-    ) -> Self {
+impl<'tcx> From<rustc_middle::ty::PlaceholderType<'tcx>> for Placeholder<BoundTy> {
+    fn from(value: rustc_middle::ty::PlaceholderType<'tcx>) -> Self {
         Placeholder {
             universe: value.universe.into(),
-            bound: (&value.bound).hir_into(tcx),
+            bound: (&value.bound).into(),
+        }
+    }
+}
+
+impl<'tcx> From<rustc_middle::ty::PlaceholderRegion<'tcx>> for Placeholder<BoundRegion> {
+    fn from(value: rustc_middle::ty::PlaceholderRegion<'tcx>) -> Self {
+        Placeholder {
+            universe: value.universe.into(),
+            bound: value.bound.into(),
         }
     }
 }
@@ -2955,29 +3034,8 @@ impl From<rustc_middle::ty::UniverseIndex> for UniverseIndex {
     }
 }
 
-impl<'tcx> FromHir<'tcx, &rustc_middle::ty::BoundTy> for BoundTy {
-    fn from_hir(value: &rustc_middle::ty::BoundTy, tcx: TyCtxt<'tcx>) -> Self {
-        BoundTy {
-            var: value.var.into(),
-            kind: (&value.kind).hir_into(tcx),
-        }
-    }
-}
-
 impl From<rustc_middle::ty::BoundVar> for BoundVar {
     fn from(value: rustc_middle::ty::BoundVar) -> Self {
         Self(value.as_u32())
-    }
-}
-
-impl<'tcx> FromHir<'tcx, &rustc_middle::ty::BoundTyKind> for BoundTyKind {
-    fn from_hir(value: &rustc_middle::ty::BoundTyKind, _: TyCtxt<'tcx>) -> Self {
-        match value {
-            rustc_middle::ty::BoundTyKind::Anon => Self::Anon,
-            rustc_middle::ty::BoundTyKind::Param(def_id, symbol) => Self::Param {
-                def_id: def_id.into(),
-                symbol: symbol.into(),
-            },
-        }
     }
 }

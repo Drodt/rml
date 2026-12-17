@@ -283,6 +283,7 @@ pub enum TermStrStyle {
 pub enum TermBorrowKind {
     Ref,
     Raw,
+    Pin,
 }
 
 /// Matches may be declared by the user or are created when lowering the AST to
@@ -444,7 +445,7 @@ pub enum TermPatKind {
     Struct {
         path: TermQPath,
         fields: Vec<TermPatField>,
-        rest: bool,
+        rest: Option<Span>,
     },
     TupleStruct {
         path: TermQPath,
@@ -460,9 +461,6 @@ pub enum TermPatKind {
     Tuple {
         pats: Vec<TermPat>,
         dot_dot_pos: TermDotDotPos,
-    },
-    Box {
-        pat: Box<TermPat>,
     },
     Ref {
         pat: Box<TermPat>,
@@ -503,7 +501,6 @@ pub enum PatTermKind {
         // once instead of matching on unop neg expressions everywhere.
         negated: bool,
     },
-    ConstBlock(TermConstBlock),
     /// A path pattern for a unit struct/variant or a (maybe-associated)
     /// constant.
     Path(TermQPath),
@@ -637,9 +634,33 @@ pub struct TermConstArg {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub enum TermConstArgKind {
+    Tup(Vec<TermConstArg>),
     Path(TermQPath),
     Anon(TermAnonConst),
+    /// Construction of a struct or struct variant.
+    Struct {
+        path: TermQPath,
+        fields: Vec<TermConstArgField>,
+    },
+    /// Call of a tuple constructor.
+    TupleCall {
+        path: TermQPath,
+        args: Vec<TermConstArg>,
+    },
+    Array(Vec<TermConstArg>),
     Infer,
+    Literal {
+        lit: TermLitKind,
+        negated: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TermConstArgField {
+    pub hir_id: HirId,
+    pub span: Span,
+    pub field: Ident,
+    pub arg: TermConstArg,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -683,9 +704,12 @@ pub enum TermAngleBrackets {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub enum TermLifetimeSyntax {
-    Hidden,
-    Anonymous,
-    Named,
+    /// E.g., `&Type`.
+    Implicit,
+    /// E.g., `&'_ Type`.
+    ExplicitAnonymous,
+    /// E.g., `&'a Type`.
+    ExplicitBound,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -706,14 +730,16 @@ pub enum TermTyKind {
         len: Box<TermConstArg>,
     },
     Ptr {
-        ty: Box<TermMutTy>,
+        ty: Box<TermTy>,
+        r#mut: bool,
     },
     Ref {
         lifetime: TermLifetime,
-        ty: Box<TermMutTy>,
+        ty: Box<TermTy>,
+        r#mut: bool,
     },
-    BareFn {
-        ty: TermBareFnTy,
+    FnPtr {
+        ty: TermFnPtrTy,
     },
     Never,
     Tup {
@@ -730,9 +756,6 @@ pub enum TermTyKind {
         lifetime: TermLifetime,
         syntax: TermTraitObjectSyntax,
     },
-    Typeof {
-        r#const: Box<TermAnonConst>,
-    },
     InferDelegation {
         def_id: DefId,
     },
@@ -742,6 +765,17 @@ pub enum TermTyKind {
     Pat {
         ty: Box<TermTy>,
         pat: TermTyPat,
+    },
+    /// Field representing type (`field_of!(Struct, field)`).
+    FieldOf {
+        ty: Box<TermTy>,
+        variant: Option<Ident>,
+        field: Ident,
+    },
+    /// A view of a type, `T.{ field_1, field_2 }`.
+    View {
+        ty: Box<TermTy>,
+        fields: Vec<Ident>,
     },
     Infer,
 }
@@ -777,7 +811,7 @@ pub struct TermOpaqueTy {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct TermBareFnTy {
+pub struct TermFnPtrTy {
     pub abi: TermAbi,
     pub generic_params: Vec<TermGenericParam>,
     pub decl: TermFnDecl,
@@ -827,20 +861,19 @@ pub enum TermAbi {
     EfiApi,
     AvrInterrupt,
     AvrNonBlockingInterrupt,
-    CCmseNonSecureCall,
-    CCmseNonSecureEntry,
+    CmseNonSecureCall,
+    CmseNonSecureEntry,
     System { unwind: bool },
     RustCall,
-    Unadjusted,
     RustCold,
+    RustInvalid,
+    RustPreserveNone,
+    RustTail,
+    LlvmIntrinsic,
+    Custom,
+    Swift,
     RiscvInterruptM,
     RiscvInterruptS,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct TermMutTy {
-    pub ty: TermTy,
-    pub mutbl: TermMutability,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -859,7 +892,6 @@ pub enum TermMutability {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub enum TermTraitObjectSyntax {
     Dyn,
-    DynStar,
     None,
 }
 
@@ -906,7 +938,6 @@ pub enum TermGenericParamKind {
     Const {
         ty: TermTy,
         default: Option<TermConstArg>,
-        synthetic: bool,
     },
 }
 
@@ -934,10 +965,6 @@ pub enum TermQPath {
         ty: Box<TermTy>,
         seg: TermPathSegment,
     },
-    LangItem {
-        item: TermLangItem,
-        span: Span,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -961,7 +988,6 @@ pub enum TermRes<Id = HirId> {
     },
     SelfTyAlias {
         alias_to: DefId,
-        forbid_generic: bool,
         is_trait_impl: bool,
     },
     SelfCtor {
@@ -1024,7 +1050,6 @@ pub enum TermDefKind {
     Use,
     ForeignMod,
     AnonConst,
-    InlineConst,
     OpaqueTy,
     ImplTraitPlaceholder,
     Field,
@@ -1094,225 +1119,3 @@ pub enum TermMacroKind {
     Attr,
     Derive,
 }
-
-macro_rules! basic_enum {
-    ($name:ident, $p:path, $($vars:ident),*) => {
-        #[derive(Debug, Clone, Serialize,  PartialEq, Eq)]
-        pub enum $name {
-            $($vars),*
-        }
-
-        impl<'hir> From<&'hir $p> for $name {
-            fn from(value: &'hir $p) -> Self {
-                use $p::*;
-                match value {
-                    $(
-                        $vars => Self::$vars
-                    ),*
-                }
-            }
-        }
-    };
-}
-
-basic_enum!(
-    TermLangItem,
-    rustc_hir::lang_items::LangItem,
-    UseCloned,
-    UnsafeUnpin,
-    UnsafePinned,
-    ReceiverTarget,
-    LegacyReceiver,
-    PanicNullPointerDereference,
-    PanicCoroutineResumedDrop,
-    PanicAsyncFnResumedDrop,
-    PanicAsyncGenFnResumedDrop,
-    BikeshedGuaranteedNoDrop,
-    RangeCopy,
-    RangeInclusiveCopy,
-    ContractBuildCheckEnsures,
-    ContractCheckRequires,
-    DefaultTrait4,
-    DefaultTrait3,
-    DefaultTrait2,
-    DefaultTrait1,
-    ContractCheckEnsures,
-    RangeMin,
-    RangeSub,
-    RangeFromCopy,
-    CoercePointeeValidated,
-    RangeMax,
-    PanicGenFnNoneDrop,
-    Sized,
-    Unsize,
-    StructuralPeq,
-    Copy,
-    Clone,
-    CloneFn,
-    Sync,
-    DiscriminantKind,
-    Discriminant,
-    PointeeTrait,
-    Metadata,
-    DynMetadata,
-    Freeze,
-    FnPtrTrait,
-    FnPtrAddr,
-    Drop,
-    Destruct,
-    AsyncDrop,
-    AsyncDropInPlace,
-    CoerceUnsized,
-    DispatchFromDyn,
-    TransmuteOpts,
-    TransmuteTrait,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    Neg,
-    Not,
-    BitXor,
-    BitAnd,
-    BitOr,
-    Shl,
-    Shr,
-    AddAssign,
-    SubAssign,
-    MulAssign,
-    DivAssign,
-    RemAssign,
-    BitXorAssign,
-    BitAndAssign,
-    BitOrAssign,
-    ShlAssign,
-    ShrAssign,
-    Index,
-    IndexMut,
-    UnsafeCell,
-    VaList,
-    Deref,
-    DerefMut,
-    DerefPure,
-    DerefTarget,
-    Receiver,
-    Fn,
-    FnMut,
-    FnOnce,
-    AsyncFn,
-    AsyncFnMut,
-    AsyncFnOnce,
-    AsyncFnOnceOutput,
-    CallOnceFuture,
-    CallRefFuture,
-    AsyncFnKindHelper,
-    AsyncFnKindUpvars,
-    FnOnceOutput,
-    Iterator,
-    FusedIterator,
-    Future,
-    FutureOutput,
-    AsyncIterator,
-    CoroutineState,
-    Coroutine,
-    CoroutineReturn,
-    CoroutineYield,
-    CoroutineResume,
-    Unpin,
-    Pin,
-    OrderingEnum,
-    PartialEq,
-    PartialOrd,
-    CVoid,
-    Panic,
-    PanicNounwind,
-    PanicFmt,
-    ConstPanicFmt,
-    PanicBoundsCheck,
-    PanicMisalignedPointerDereference,
-    PanicInfo,
-    PanicLocation,
-    PanicImpl,
-    PanicCannotUnwind,
-    PanicInCleanup,
-    PanicAddOverflow,
-    PanicSubOverflow,
-    PanicMulOverflow,
-    PanicDivOverflow,
-    PanicRemOverflow,
-    PanicNegOverflow,
-    PanicShrOverflow,
-    PanicShlOverflow,
-    PanicDivZero,
-    PanicRemZero,
-    PanicCoroutineResumed,
-    PanicAsyncFnResumed,
-    PanicAsyncGenFnResumed,
-    PanicGenFnNone,
-    PanicCoroutineResumedPanic,
-    PanicAsyncFnResumedPanic,
-    PanicAsyncGenFnResumedPanic,
-    PanicGenFnNonePanic,
-    BeginPanic,
-    FormatArgument,
-    FormatArguments,
-    FormatCount,
-    FormatPlaceholder,
-    FormatUnsafeArg,
-    ExchangeMalloc,
-    DropInPlace,
-    AllocLayout,
-    Start,
-    EhPersonality,
-    EhCatchTypeinfo,
-    OwnedBox,
-    GlobalAlloc,
-    PtrUnique,
-    PhantomData,
-    ManuallyDrop,
-    MaybeUninit,
-    Termination,
-    Try,
-    Tuple,
-    SliceLen,
-    TryTraitFromResidual,
-    TryTraitFromOutput,
-    TryTraitBranch,
-    TryTraitFromYeet,
-    PointerLike,
-    ConstParamTy,
-    UnsizedConstParamTy,
-    Poll,
-    PollReady,
-    PollPending,
-    AsyncGenReady,
-    AsyncGenPending,
-    AsyncGenFinished,
-    ResumeTy,
-    GetContext,
-    Context,
-    FuturePoll,
-    AsyncIteratorPollNext,
-    IntoAsyncIterIntoIter,
-    Option,
-    OptionSome,
-    OptionNone,
-    ResultOk,
-    ResultErr,
-    ControlFlowContinue,
-    ControlFlowBreak,
-    IntoFutureIntoFuture,
-    IntoIterIntoIter,
-    IteratorNext,
-    PinNewUnchecked,
-    RangeFrom,
-    RangeFull,
-    RangeInclusiveStruct,
-    RangeInclusiveNew,
-    Range,
-    RangeToInclusive,
-    RangeTo,
-    String,
-    CStr
-);

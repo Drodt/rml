@@ -2437,14 +2437,13 @@ pub(super) fn convert_adt_def<'tcx>(
         let def = &og_variants[idx];
         variants.insert(VariantIdx(idx.as_u32()), convert_variant_def(def, tcx));
     }
-    let item = Some(tcx.generics_of(value.did()).into());
     AdtDef {
         did: (&value.did()).into(),
         variants,
         flags: AdtFlags(value.flags().bits()),
         kind: value.adt_kind().into(),
         path_str: tcx.def_path_str(value.did()),
-        foreign_generics: item,
+        generics: tcx.generics_of(value.did()).into(),
     }
 }
 

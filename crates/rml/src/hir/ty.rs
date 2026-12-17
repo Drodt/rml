@@ -107,7 +107,7 @@ pub struct AdtDef {
     // pub repr: ReprOptions,
     pub kind: AdtKind,
     pub path_str: String,
-    pub foreign_generics: Option<TyGenerics>,
+    pub generics: TyGenerics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

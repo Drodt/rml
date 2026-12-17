@@ -186,7 +186,14 @@ pub fn collect_hir_specs(tcx: TyCtxt<'_>) -> HirSpecMap {
     let mut all_loop_mods = HashMap::new();
     let mut all_loop_vars = HashMap::new();
 
-    for did in tcx.hir_body_owners() {
+    // Trait methods without a body can have specifications, too.
+    let required_methods = tcx
+        .hir_crate_items(())
+        .trait_items()
+        .map(|id| id.owner_id.def_id)
+        .filter(|&did| tcx.hir_maybe_body_owned_by(did).is_none());
+
+    for did in tcx.hir_body_owners().chain(required_methods) {
         let did = did.to_def_id();
 
         for attr in util::all_attrs(tcx, did) {

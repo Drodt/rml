@@ -12,11 +12,21 @@ use crate::util::{
 
 pub(crate) fn fn_spec_item(
     spec_id: Ident,
-    sig: Signature,
+    mut sig: Signature,
     result: FnArg,
     mut spec: Spec,
     span: Span,
 ) -> TS2 {
+    // The generated items may end up in a trait. With this bound, they do not
+    // prevent the use of `dyn Trait`.
+    let has_self = sig.receiver().is_some();
+    if has_self {
+        sig.generics
+            .make_where_clause()
+            .predicates
+            .push(parse_quote!(Self: Sized));
+    }
+
     let is_normal = spec.is_normal();
     let spec_attr = if is_normal {
         "spec_normal"
@@ -170,6 +180,12 @@ pub(crate) fn fn_spec_item(
         .map(|n| parse_quote_spanned! { span => #[rml::spec_name=#n] });
 
     let spec_name_str = spec_id.to_string();
+    // Traits with constants can never be used as `dyn Trait`.
+    let case_item = if has_self {
+        quote_spanned! { span => fn #spec_id() where Self: Sized {} }
+    } else {
+        quote_spanned! { span => const #spec_id: bool = false; }
+    };
     quote_spanned! { span =>
         #(#pre)*
         #(#post)*
@@ -184,6 +200,6 @@ pub(crate) fn fn_spec_item(
         #modi_attr
         #div_attr
         #spec_name
-        const #spec_id: bool = false;
+        #case_item
     }
 }

@@ -20,12 +20,6 @@ pub(crate) struct FnOrMethod {
     pub semi_token: Option<Token![;]>,
 }
 
-impl FnOrMethod {
-    pub fn is_trait_signature(&self) -> bool {
-        self.semi_token.is_some()
-    }
-}
-
 /// The subject or target of a specification case. Either a function/method, or
 /// a closure.
 pub(crate) enum ContractSubject {
